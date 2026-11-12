@@ -22,6 +22,7 @@ Uma coleção pequena e cuidadosa de skills e plugins para o [Claude Code](https
 | [**tidy-board**](plugins/tidy-board/README.pt-BR.md) | Branches, worktrees e stashes obsoletos do git como cards em um painel local. Cada card mostra a prova de que já foi mesclado; você escolhe apagar, manter ou depois; um `apply` separado reconfere cada item aprovado antes de apagar, e o que existe em um lugar só ganha backup antes. | [CHANGELOG](plugins/tidy-board/CHANGELOG.md) |
 | [**housekeeping**](plugins/housekeeping/README.pt-BR.md) | Ferramentas pequenas que mantêm um repositório e uma sessão de trabalho honestos sem mexer nos seus arquivos versionados. O doc-truth confere se o que seus documentos markdown dizem existe (caminhos citados, links e âncoras, paridade de títulos EN/PT-BR, versões e lista de plugins contra os manifestos); o handoff escreve uma nota de fim de sessão com os fatos do git e as citações conferidos; o todo-sweep faz a triagem de comentários TODO e FIXME, do mais antigo ao mais novo, num painel local. | [CHANGELOG](plugins/housekeeping/CHANGELOG.md) |
 | [**header-footer**](plugins/header-footer/README.pt-BR.md) | Uma linha de header no topo de cada resposta do Claude (hora, data, branch e mais), calculada por um hook para nunca ser chutada, e um footer configurável na status line (tokens da sessão, limites do plano, relógio, branch, modelo, contexto). Um arquivo de configuração e um comando para ligar ou desligar cada parte ou escolher seus campos. | [CHANGELOG](plugins/header-footer/CHANGELOG.md) |
+| [**tab-keeper**](plugins/tab-keeper/README.pt-BR.md) | As janelas, abas e painéis do iTerm2 salvos com a sessão do Claude que roda em cada um, e reabertos depois com cada sessão retomada no seu painel. Depois de um travamento ou de um reinício, reabre as sessões do Claude cujo painel sumiu, a partir de um registro que os hooks mantêm. Nada abre antes de você ver o plano. Só macOS com iTerm2. | [CHANGELOG](plugins/tab-keeper/CHANGELOG.md) |
 
 ## Instalação
 
@@ -34,6 +35,7 @@ Dentro do Claude Code:
 /plugin install tidy-board@capybara-toolbox
 /plugin install housekeeping@capybara-toolbox
 /plugin install header-footer@capybara-toolbox
+/plugin install tab-keeper@capybara-toolbox
 ```
 
 Instale só os plugins que quiser, reinicie o Claude Code e peça em linguagem natural ou chame a skill pelo nome:
@@ -45,6 +47,7 @@ Instale só os plugins que quiser, reinicie o Claude Code e peça em linguagem n
 | tidy-board | *"limpa meus branches velhos"* | `/tidy-board:tidy-board` |
 | housekeeping | *"confere os docs"*, *"faz o handoff"*, *"faz a triagem dos TODOs"* | `/housekeeping:doc-truth`, `/housekeeping:handoff`, `/housekeeping:todo-sweep` |
 | header-footer | *"põe a branch no header"*, *"liga o footer"* | `/header-footer:header-footer` |
+| tab-keeper | *"salva minhas abas"*, *"o iTerm fechou, reabre minhas sessões"* | `/tab-keeper:tab-keeper` |
 
 <details>
 <summary>Outras formas de instalar</summary>
@@ -84,6 +87,7 @@ git clone https://github.com/dvwinck/capybara-toolbox.git
 │   ├── publish-check/
 │   ├── housekeeping/
 │   ├── header-footer/                # também traz um hook (hooks/hooks.json)
+│   ├── tab-keeper/                   # também traz hooks; fala com o iTerm2 pelo osascript
 │   └── tidy-board/                   # embute uma cópia gerada do motor do ar-board
 │       ├── .claude-plugin/plugin.json
 │       ├── skills/tidy-board/        # SKILL.md, scripts/, examples/

@@ -22,6 +22,7 @@ A small, carefully built collection of skills and plugins for [Claude Code](http
 | [**tidy-board**](plugins/tidy-board) | Stale git branches, worktrees and stashes as cards on a local board. Each card shows its proof of being merged; you choose delete, keep or later; a separate `apply` re-checks every approved item before deleting it, and anything that exists in one place only is backed up first. | [CHANGELOG](plugins/tidy-board/CHANGELOG.md) |
 | [**housekeeping**](plugins/housekeeping) | Small tools that keep a repository and a work session honest without editing your tracked files. doc-truth checks that what your markdown documents say exists (cited paths, links and anchors, EN/PT-BR heading parity, versions and plugin lists against the manifests); handoff writes an end-of-session note whose git facts come from git and whose citations are verified; todo-sweep triages TODO and FIXME comments, oldest first, on a local board. | [CHANGELOG](plugins/housekeeping/CHANGELOG.md) |
 | [**header-footer**](plugins/header-footer) | A header line at the top of every Claude reply (time, date, branch and more), computed by a hook so it is never guessed, and a configurable status-line footer (session tokens, plan limits, clock, branch, model, context). One config file, one command to turn each piece on or off or to pick its fields. | [CHANGELOG](plugins/header-footer/CHANGELOG.md) |
+| [**tab-keeper**](plugins/tab-keeper) | Your iTerm2 windows, tabs and panes saved with the Claude session running in each one, and reopened later with every session resumed in its own pane. After a crash or a restart it reopens the Claude sessions whose pane is gone, from a registry its hooks keep. Nothing opens before you see the plan. macOS and iTerm2 only. | [CHANGELOG](plugins/tab-keeper/CHANGELOG.md) |
 
 ## Install
 
@@ -34,6 +35,7 @@ Inside Claude Code:
 /plugin install tidy-board@capybara-toolbox
 /plugin install housekeeping@capybara-toolbox
 /plugin install header-footer@capybara-toolbox
+/plugin install tab-keeper@capybara-toolbox
 ```
 
 Install only the plugins you want, restart Claude Code, then ask in plain language or call the skill by name:
@@ -45,6 +47,7 @@ Install only the plugins you want, restart Claude Code, then ask in plain langua
 | tidy-board | *"clean up my stale branches"* | `/tidy-board:tidy-board` |
 | housekeeping | *"check the docs"*, *"write a handoff"*, *"triage the TODOs"* | `/housekeeping:doc-truth`, `/housekeeping:handoff`, `/housekeeping:todo-sweep` |
 | header-footer | *"put the branch in the header"*, *"turn the footer on"* | `/header-footer:header-footer` |
+| tab-keeper | *"save my tabs"*, *"iTerm crashed, reopen my sessions"* | `/tab-keeper:tab-keeper` |
 
 <details>
 <summary>Other ways to install</summary>
@@ -84,6 +87,7 @@ git clone https://github.com/dvwinck/capybara-toolbox.git
 │   ├── publish-check/
 │   ├── housekeeping/
 │   ├── header-footer/                # also ships a hook (hooks/hooks.json)
+│   ├── tab-keeper/                   # hooks too; talks to iTerm2 through osascript
 │   └── tidy-board/                   # vendors a generated copy of the ar-board engine
 │       ├── .claude-plugin/plugin.json
 │       ├── skills/tidy-board/        # SKILL.md, scripts/, examples/
