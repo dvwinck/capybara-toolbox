@@ -1,0 +1,19 @@
+{
+  "name": "tab-keeper",
+  "description": "Saves your iTerm2 windows, tabs and panes with the Claude session running in each one, and reopens them later with every session resumed in its own pane; after a crash or a restart, it reopens the Claude sessions whose pane is gone. macOS and iTerm2; Python standard library only.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Diogo Winck",
+    "email": "diogo.winck@gmail.com"
+  },
+  "homepage": "https://github.com/dvwinck/capybara-toolbox",
+  "repository": "https://github.com/dvwinck/capybara-toolbox",
+  "license": "MIT",
+  "keywords": [
+    "iterm2",
+    "terminal",
+    "sessions",
+    "hooks",
+    "skill"
+  ]
+}
