@@ -6,6 +6,14 @@ All notable changes to the **housekeeping** plugin are documented here. The form
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-12
+
+### Fixed
+- handoff: two notes written in the same second under different session names both got collision number 1, so `resume` picked between them alphabetically, not by the order they were written. The number now counts every note of that second, whatever its session part (`<time>_sprint.md`, then `<time>-2_alpha.md`).
+- handoff: the draft's `Session name` metainfo row (pt-BR `Nome da sessao`) now names the file too, after `--session-name` and before the name set with `/rename`; before, a note could say one name in its header and carry the session id in its file name.
+- handoff: a transcript path that is not a regular file (a FIFO, a device) is skipped instead of blocking `write`, and a host with no home directory is no session name instead of a traceback.
+- handoff: the note's `Written at` row and its file name come from one reading of the clock, so they always name the same minute.
+
 ## [0.5.0] - 2026-11-12
 
 ### Added
