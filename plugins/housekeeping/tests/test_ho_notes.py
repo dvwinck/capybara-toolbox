@@ -232,7 +232,33 @@ class SessionNameTest(NoteCase):
     def test_an_explicit_name_and_id_win(self):
         self.transcript({"type": "custom-title", "customTitle": "from rename"})
         self.assertEqual(Path(self.write(session_name="Given Name")["path"]).name, "2026-10-14-090507_given-name.md")
-        self.assertEqual(Path(self.write(session_id="abc-123")["path"]).name, "2026-10-14-090507_abc-123.md")
+        self.assertEqual(Path(self.write(session_id="abc-123")["path"]).name, "2026-10-14-090507-2_abc-123.md")
+
+    def test_the_session_name_row_of_the_draft_names_the_file(self):
+        self.transcript({"type": "custom-title", "customTitle": "from rename"})
+        draft = "---\nSession name: Sprint Review\n---\n" + self.draft()
+        self.assertEqual(Path(self.write(draft)["path"]).name, "2026-10-14-090507_sprint-review.md")
+        draft = "---\nNome da sessao: Revisão da sprint\n---\n" + self.draft()  # the pt-BR key counts in any note
+        self.assertEqual(Path(self.write(draft, lang="en")["path"]).name, "2026-10-14-090507-2_revisao-da-sprint.md")
+        self.assertEqual(Path(self.write(draft, session_name="flag")["path"]).name, "2026-10-14-090507-3_flag.md")
+        draft = "---\nSession name: ///\n---\n" + self.draft()  # nothing usable: the next source
+        self.assertEqual(Path(self.write(draft)["path"]).name, "2026-10-14-090507-4_from-rename.md")
+
+    def test_notes_of_different_sessions_in_one_second_keep_their_order(self):
+        names = [Path(self.write(session_name=n)["path"]).name for n in ("sprint", "alpha")]
+        self.assertEqual(names, ["2026-10-14-090507_sprint.md", "2026-10-14-090507-2_alpha.md"])
+        self.assertEqual(ho.newest_note(self.repo / ".handoff").name, "2026-10-14-090507-2_alpha.md")
+
+    def test_a_transcript_that_is_not_a_regular_file_is_skipped(self):
+        folder = self.config / "projects" / "-p"
+        folder.mkdir(parents=True)
+        os.mkfifo(folder / (self.SID + ".jsonl"))  # open() on it would block forever
+        self.assertEqual(Path(self.write()["path"]).name, "2026-10-14-090507_%s.md" % self.SID)
+
+    def test_no_home_directory_is_no_name_not_a_failure(self):
+        os.environ.pop("CLAUDE_CONFIG_DIR")
+        with mock.patch.object(ho.Path, "home", side_effect=RuntimeError("no home")):
+            self.assertEqual(Path(self.write()["path"]).name, "2026-10-14-090507_%s.md" % self.SID)
 
     def test_a_name_with_nothing_usable_falls_back_to_the_id(self):
         self.transcript({"type": "custom-title", "customTitle": "/// ..."})
@@ -272,6 +298,17 @@ class SessionNameTest(NoteCase):
         self.assertEqual(ho.newest_note(folder).name, "2026-10-14-090508-2_a.md")
         (folder / "2026-10-14-090508-2_a.md").unlink()
         self.assertEqual(ho.newest_note(folder).name, "2026-10-14-090508_b.md")
+
+
+class ClockTest(NoteCase):
+    def test_the_written_at_row_and_the_file_name_name_the_same_moment(self):
+        self.clock.stop()
+        ticks = iter([time.struct_time((2026, 10, 14, 9, 5, 59, 2, 287, -1)), time.struct_time((2026, 10, 14, 9, 6, 1, 2, 287, -1))])
+        with mock.patch.object(ho, "NOW", lambda: next(ticks)):
+            res = self.write()
+        self.clock.start()
+        self.assertEqual(Path(res["path"]).name, "2026-10-14-090559.md")
+        self.assertIn("2026-10-14 09:05", Path(res["path"]).read_text(encoding="utf-8"))
 
 
 class ResumeTest(NoteCase):

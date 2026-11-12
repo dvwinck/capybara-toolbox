@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# handoff 0.5.0 - nota de fim de sessao com fatos do git coletados e citacoes conferidas (somente stdlib e git)
+# handoff 0.5.1 - nota de fim de sessao com fatos do git coletados e citacoes conferidas (somente stdlib e git)
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Diogo Winck
 #
@@ -22,7 +22,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 SCHEMA = 1  # of the --json output and of the data block inside a note
 NOTE_DIR = ".handoff"
 RECENT = 5  # commits listed in the note
@@ -41,6 +41,7 @@ LABEL_MAX = 60  # characters of the session label in a note's file name
 NOTE = {
     "en": {
         "unverified": " [not verified]", "meta_title": "Session metainfo", "written_at": "Written at", "repository": "Repository",
+        "session_name": "Session name",
         "expected": ("Model", "Original request", "Status"),
         "sections": ("What was done", "Decisions and why", "Next steps", "What failed or got stuck"),
         "git_title": "## Git state", "detached": "detached HEAD", "tip": ", tip {tip}", "no_commits": ", no commits",
@@ -50,6 +51,7 @@ NOTE = {
     },
     "pt-BR": {
         "unverified": " [nao verificado]", "meta_title": "Metainfo da sessao", "written_at": "Gravada em", "repository": "Repositorio",
+        "session_name": "Nome da sessao",
         "expected": ("Modelo", "Pedido original", "Status"),
         "sections": ("O que foi feito", "Decisoes e por que", "Proximos passos", "O que falhou ou travou"),
         "git_title": "## Estado do git", "detached": "HEAD solta", "tip": ", ponta {tip}", "no_commits": ", sem commits",
@@ -592,14 +594,16 @@ def transcript_title(session_id):
     is ignored. None when there is no transcript or no such entry; any read error is no name, never a failure."""
     if not session_id or not SESSION_ID.fullmatch(session_id):
         return None
-    config = os.environ.get(ENV_CONFIG) or str(Path.home() / ".claude")
     title = None
-    try:
+    try:  # Path.home() raises when there is no HOME and no passwd entry (a bare container): that is no name too
+        config = os.environ.get(ENV_CONFIG) or str(Path.home() / ".claude")
         paths = sorted(Path(config, "projects").glob("*/" + session_id + ".jsonl"))
-    except OSError:
+    except (OSError, RuntimeError, KeyError):
         return None
     for path in paths:
         try:
+            if not path.is_file():  # a FIFO or a device would block open() forever
+                continue
             with open(path, "rb") as fh:
                 for line in fh:
                     if b'"custom-title"' not in line:  # cheap filter: a transcript can be many megabytes
@@ -615,14 +619,35 @@ def transcript_title(session_id):
     return title
 
 
-def session_label(session_id=None, session_name=None):
-    """The session part of a note's file name: the name the user gave the session (`session_name`, else the one
-    set with /rename), else the session id, else nothing. `session_id` defaults to CLAUDE_CODE_SESSION_ID."""
+SESSION_NAME_KEYS = {NOTE[lang]["session_name"].lower() for lang in LANGS}  # the metainfo row, in either language
+
+
+def row_session_name(rows):
+    """The value of the draft's `Session name` (pt-BR `Nome da sessao`) metainfo row, or None."""
+    return next((v for k, v in rows if k.lower() in SESSION_NAME_KEYS), None)
+
+
+def session_label(session_id=None, session_name=None, rows=()):
+    """The session part of a note's file name, the first that leaves something usable: `session_name`, the draft's
+    `Session name` metainfo row, the name set with /rename, the session id; else nothing. `session_id` defaults
+    to CLAUDE_CODE_SESSION_ID."""
     if session_id is None:
         session_id = os.environ.get(ENV_SESSION, "")
     session_id = session_id.strip()
-    name = session_name if session_name is not None and session_name.strip() else transcript_title(session_id)
-    return slug(name or "") or (slug(session_id) if SESSION_ID.fullmatch(session_id or "-") else "")
+    for name in (session_name, row_session_name(rows)):
+        if name and slug(name):
+            return slug(name)
+    return slug(transcript_title(session_id) or "") or (slug(session_id) if SESSION_ID.fullmatch(session_id or "-") else "")
+
+
+def next_collision(folder, stamp):
+    """The collision number for a new note of this second: one past the highest any note of the same second has,
+    whatever its session part, so the number keeps recording the order of writing (1 is written without `-1`)."""
+    try:
+        taken = [k[1] for k in map(note_key, os.listdir(folder)) if k and k[0] == stamp]
+    except OSError:
+        taken = []
+    return max(taken) + 1 if taken else 1
 
 
 def write_note(root, draft, out_dir=None, base=None, lang=DEFAULT_LANG, session_id=None, session_name=None):
@@ -632,7 +657,8 @@ def write_note(root, draft, out_dir=None, base=None, lang=DEFAULT_LANG, session_
     agent_rows, body, skipped = split_front(draft)
     agent_rows = clean_meta(agent_rows)
     results = check_text(root, body)
-    when = time.strftime("%Y-%m-%d %H:%M", NOW())
+    now = NOW()  # read once: the note's "Written at" and its file name must name the same moment
+    when = time.strftime("%Y-%m-%d %H:%M", now)
     meta = meta_rows(root, agent_rows, when, lang)
     text = render_note(facts, meta, mark_unverified(body, results, lang), results, when, lang)
     for r in results:  # the lines the person wrote, not the lines left after the metainfo block
@@ -646,16 +672,17 @@ def write_note(root, draft, out_dir=None, base=None, lang=DEFAULT_LANG, session_
         folder.mkdir(parents=True, exist_ok=True)
     except OSError as e:
         raise HandoffError(say("mkdir_failed", folder=folder, e=e.strerror or e))
-    stamp = time.strftime("%Y-%m-%d-%H%M%S", NOW())
-    label = session_label(session_id, session_name)
+    stamp = time.strftime("%Y-%m-%d-%H%M%S", now)
+    label = session_label(session_id, session_name, agent_rows)
     suffix = "_" + label if label else ""
-    name, n = stamp + suffix + ".md", 2
+    n = next_collision(folder, stamp)
     while True:
+        name = f"{stamp}{'' if n == 1 else f'-{n}'}{suffix}.md"
         try:  # private (the note may name internal paths) and exclusive (two runs in a second never share a file)
             fd = os.open(str(folder / name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             break
         except FileExistsError:
-            name, n = f"{stamp}-{n}{suffix}.md", n + 1
+            n += 1
         except OSError as e:
             raise HandoffError(say("create_failed", folder=folder, e=e.strerror or e))
     try:
@@ -852,7 +879,7 @@ def parser():
     w.add_argument("--out", help=f"notes folder (default: {NOTE_DIR}/ at the root)")
     w.add_argument("--base")
     w.add_argument("--session-id", help=f"session id for the file name (default: {ENV_SESSION})")
-    w.add_argument("--session-name", help="session name for the file name (default: the one set with /rename, if any)")
+    w.add_argument("--session-name", help="session name for the file name (default: the draft's Session name row, then /rename)")
     w.add_argument("--json", action="store_true")
     v = sub.add_parser("verify", parents=[lang], help="check the citations of a note or a draft")
     v.add_argument("file")
