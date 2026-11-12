@@ -58,7 +58,7 @@ An end-of-session note a fresh session can pick up from. Ask Claude *"write a ha
 ```bash
 S=plugins/housekeeping/skills/handoff/scripts
 python3 -I $S/handoff.py collect                          # the git facts only
-python3 -I $S/handoff.py write --draft draft.md           # check the citations, save .handoff/<date>-<time>.md
+python3 -I $S/handoff.py write --draft draft.md           # check the citations, save .handoff/<date>-<time>_<session>.md
 python3 -I $S/handoff.py verify draft.md                  # check the citations of any note, never edits it
 python3 -I $S/handoff.py resume                           # the newest note, and what changed since
 ```

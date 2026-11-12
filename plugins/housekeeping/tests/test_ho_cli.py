@@ -92,6 +92,19 @@ class WriteCliTest(CliCase):
         self.assertEqual((rc, data["schema"], len(data["citations"])), (0, 1, 1))
         self.assertNotIn("start", data["citations"][0])
 
+    def test_the_session_flags_name_the_file_and_json_reports_the_label(self):
+        draft = self.draft_file("## What was done\n`file:src/a.py`\n")
+        rc, out, _ = run_main(["write", str(self.repo), "--draft", draft, "--session-name", "Sprint Review", "--json"])
+        data = json.loads(out)
+        self.assertEqual((rc, Path(data["path"]).name, data["session"]), (0, "2026-10-14-090507_sprint-review.md", "sprint-review"))
+        rc, out, _ = run_main(["write", str(self.repo), "--draft", draft, "--session-id", "abc-123"])
+        self.assertIn("2026-10-14-090507_abc-123.md", out)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "from-env"}):
+            rc, out, _ = run_main(["write", str(self.repo), "--draft", draft])
+        self.assertIn("2026-10-14-090507_from-env.md", out)
+        rc, out, _ = run_main(["resume", str(self.repo), "--json"])
+        self.assertEqual(Path(json.loads(out)["path"]).name, "2026-10-14-090507_sprint-review.md")  # same second: by name
+
     def test_a_missing_draft_is_an_error(self):
         rc, out, err = run_main(["write", str(self.repo), "--draft", str(self.tmp / "none.md")])
         self.assertEqual((rc, out), (2, ""))

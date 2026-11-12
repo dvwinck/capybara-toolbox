@@ -6,6 +6,11 @@ All notable changes to the **housekeeping** plugin are documented here. The form
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-12
+
+### Added
+- handoff: the note's file name carries the session, `.handoff/<date>-<time>_<session>.md`. `<session>` is the name the user gave the session with `/rename` (the last `custom-title` entry of the session's Claude Code transcript under `CLAUDE_CONFIG_DIR`, default `~/.claude`), else the session id (`CLAUDE_CODE_SESSION_ID`), lower case, without accents and at most 60 characters; the automatic `ai-title` is not a name. Outside Claude Code the name is the time only, as before. `write --session-name` and `--session-id` override what is detected, and `write --json` reports the label in `session`. An id that is not letters, digits and dashes is never used. `resume` still picks the newest note by its time, then by its collision number, then by its session part; notes named the old way resume unchanged.
+
 ## [0.4.0] - 2026-10-23
 
 ### Added

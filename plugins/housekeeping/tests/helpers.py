@@ -6,7 +6,8 @@ import importlib.util
 import os
 import subprocess
 
-os.environ.pop("CAPYBARA_LANG", None)  # the defaults the suite pins must not depend on the shell that runs it
+for _var in ("CAPYBARA_LANG", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR"):  # the defaults the suite pins must not depend on the shell that runs it
+    os.environ.pop(_var, None)
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent  # the plugin directory (plugins/housekeeping)

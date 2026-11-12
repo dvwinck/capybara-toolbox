@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-# handoff 0.4.0 - nota de fim de sessao com fatos do git coletados e citacoes conferidas (somente stdlib e git)
+# handoff 0.5.0 - nota de fim de sessao com fatos do git coletados e citacoes conferidas (somente stdlib e git)
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Diogo Winck
 #
 # Uso:
 #   handoff.py collect [REPO] [--base REF] [--json]                   # fatos do git (branch, ponta, a frente/atras, sujos...)
-#   handoff.py write   [REPO] --draft FILE|- [--out DIR] [--base REF] # confere as citacoes e grava .handoff/AAAA-MM-DD-hhmmss.md
+#   handoff.py write   [REPO] --draft FILE|- [--out DIR] [--base REF] # confere as citacoes e grava .handoff/AAAA-MM-DD-hhmmss_<sessao>.md
+#                      [--session-id ID] [--session-name NOME]        # <sessao>: o nome dado pelo usuario (/rename), senao o id da sessao
 #                                                                     # (um bloco --- Chave: Valor --- no inicio do rascunho vira a metainfo da nota)
 #   handoff.py verify  FILE [REPO] [--json]                           # confere as citacoes de uma nota ou rascunho
 #   handoff.py resume  [REPO] [--file FILE] [--json]                  # mostra a nota mais recente e o que mudou desde entao
@@ -18,9 +19,10 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SCHEMA = 1  # of the --json output and of the data block inside a note
 NOTE_DIR = ".handoff"
 RECENT = 5  # commits listed in the note
@@ -28,6 +30,10 @@ LANGS = ("en", "pt-BR")  # languages of the note and of the messages (--lang); t
 DEFAULT_LANG = "en"
 ENV_LANG = "CAPYBARA_LANG"  # one shell-wide default for every Capybara Toolbox script
 CLI_LANG = DEFAULT_LANG  # the language of this run's messages, set by main()
+ENV_SESSION = "CLAUDE_CODE_SESSION_ID"  # set by Claude Code in the shell of every Bash call
+ENV_CONFIG = "CLAUDE_CONFIG_DIR"  # where Claude Code keeps its transcripts (default ~/.claude)
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")  # what may be put in a glob and in a file name
+LABEL_MAX = 60  # characters of the session label in a note's file name
 
 # The fixed texts the tool writes into a note, per language. The pt-BR side is exactly what 0.3.1 wrote (accent-
 # free), so every note written before 0.4.0 is a pt-BR note. `resume` and `verify` recognise the tool's parts in
@@ -375,7 +381,7 @@ def mark_unverified(text, results, lang=DEFAULT_LANG):
 SECTIONS = {lang: NOTE[lang]["sections"] for lang in LANGS}  # the draft's headings: either language counts
 DATA_OPEN = "<!-- handoff:data "
 DATA_CLOSE = "} -->"
-NOTE_NAME = re.compile(r"(\d{4}-\d{2}-\d{2}-\d{6})(?:-(\d+))?\.md")
+NOTE_NAME = re.compile(r"(\d{4}-\d{2}-\d{2}-\d{6})(?:-(\d+))?(?:_([a-z0-9][a-z0-9.-]*))?\.md")  # stamp, collision, session
 SHOWN = 8  # file names listed per group in the git section
 NOW = time.localtime  # a function: the tests replace it
 
@@ -571,9 +577,57 @@ def render_note(facts, meta, draft, results, when, lang=DEFAULT_LANG):
             + git_section(facts, lang) + "\n\n" + draft.strip("\n") + "\n\n" + data_block(data) + "\n")
 
 
-def write_note(root, draft, out_dir=None, base=None, lang=DEFAULT_LANG):
+def slug(text):
+    """A file-name-safe form of a session name or id: accents dropped, lower case, every other run of characters
+    a single `-`, at most LABEL_MAX characters. Empty when nothing usable is left."""
+    text = unicodedata.normalize("NFKD", str(text))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch)).lower()
+    text = re.sub(r"[^a-z0-9.]+", "-", text).strip("-.")
+    return text[:LABEL_MAX].strip("-.")
+
+
+def transcript_title(session_id):
+    """The name the user gave the session with /rename: the last `custom-title` entry of its Claude Code
+    transcript (`<config dir>/projects/*/<id>.jsonl`). The automatic `ai-title` is not a name the user gave, so it
+    is ignored. None when there is no transcript or no such entry; any read error is no name, never a failure."""
+    if not session_id or not SESSION_ID.fullmatch(session_id):
+        return None
+    config = os.environ.get(ENV_CONFIG) or str(Path.home() / ".claude")
+    title = None
+    try:
+        paths = sorted(Path(config, "projects").glob("*/" + session_id + ".jsonl"))
+    except OSError:
+        return None
+    for path in paths:
+        try:
+            with open(path, "rb") as fh:
+                for line in fh:
+                    if b'"custom-title"' not in line:  # cheap filter: a transcript can be many megabytes
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(entry, dict) and entry.get("type") == "custom-title" and isinstance(entry.get("customTitle"), str):
+                        title = entry["customTitle"]
+        except OSError:
+            continue
+    return title
+
+
+def session_label(session_id=None, session_name=None):
+    """The session part of a note's file name: the name the user gave the session (`session_name`, else the one
+    set with /rename), else the session id, else nothing. `session_id` defaults to CLAUDE_CODE_SESSION_ID."""
+    if session_id is None:
+        session_id = os.environ.get(ENV_SESSION, "")
+    session_id = session_id.strip()
+    name = session_name if session_name is not None and session_name.strip() else transcript_title(session_id)
+    return slug(name or "") or (slug(session_id) if SESSION_ID.fullmatch(session_id or "-") else "")
+
+
+def write_note(root, draft, out_dir=None, base=None, lang=DEFAULT_LANG, session_id=None, session_name=None):
     """Check the draft's citations, mark the ones that fail, and save the note, in `lang`, in a new file (never over
-    another)."""
+    another) named after the time and the session (see session_label)."""
     facts = collect(root, base)
     agent_rows, body, skipped = split_front(draft)
     agent_rows = clean_meta(agent_rows)
@@ -593,13 +647,15 @@ def write_note(root, draft, out_dir=None, base=None, lang=DEFAULT_LANG):
     except OSError as e:
         raise HandoffError(say("mkdir_failed", folder=folder, e=e.strerror or e))
     stamp = time.strftime("%Y-%m-%d-%H%M%S", NOW())
-    name, n = stamp + ".md", 2
+    label = session_label(session_id, session_name)
+    suffix = "_" + label if label else ""
+    name, n = stamp + suffix + ".md", 2
     while True:
         try:  # private (the note may name internal paths) and exclusive (two runs in a second never share a file)
             fd = os.open(str(folder / name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             break
         except FileExistsError:
-            name, n = f"{stamp}-{n}.md", n + 1
+            name, n = f"{stamp}-{n}{suffix}.md", n + 1
         except OSError as e:
             raise HandoffError(say("create_failed", folder=folder, e=e.strerror or e))
     try:
@@ -616,7 +672,7 @@ def write_note(root, draft, out_dir=None, base=None, lang=DEFAULT_LANG):
                 pass
         raise HandoffError(say("write_failed", path=folder / name, e=e.strerror or e))
     os.close(fd)
-    return {"path": str(folder / name), "facts": facts, "meta": meta, "citations": results,
+    return {"path": str(folder / name), "session": label, "facts": facts, "meta": meta, "citations": results,
             "missing": missing_sections(body, lang), "missing_meta": missing_meta(agent_rows, lang)}
 
 
@@ -680,12 +736,13 @@ def check_note(root, text):
 
 def note_key(name):
     m = NOTE_NAME.fullmatch(name)
-    return (m.group(1), int(m.group(2) or 1)) if m else None
+    return (m.group(1), int(m.group(2) or 1), m.group(3) or "") if m else None
 
 
 def newest_note(folder):
-    """The newest note of a folder: by its timestamp, then by its collision number. Anything that is not a regular
-    note file is ignored."""
+    """The newest note of a folder: by its timestamp, then by its collision number (then by its session part, so
+    two sessions that wrote in the same second still give one answer). Anything that is not a regular note file is
+    ignored."""
     best = None
     for p in Path(folder).glob("*.md"):
         key = note_key(p.name)
@@ -794,6 +851,8 @@ def parser():
     w.add_argument("--draft", required=True, help="file with the draft, or - for standard input")
     w.add_argument("--out", help=f"notes folder (default: {NOTE_DIR}/ at the root)")
     w.add_argument("--base")
+    w.add_argument("--session-id", help=f"session id for the file name (default: {ENV_SESSION})")
+    w.add_argument("--session-name", help="session name for the file name (default: the one set with /rename, if any)")
     w.add_argument("--json", action="store_true")
     v = sub.add_parser("verify", parents=[lang], help="check the citations of a note or a draft")
     v.add_argument("file")
@@ -841,13 +900,13 @@ def run_command(args):
             emit(args, facts, facts_report(facts))
             return 0
         if args.cmd == "write":
-            res = write_note(root, read_draft(args.draft), args.out, args.base, CLI_LANG)
+            res = write_note(root, read_draft(args.draft), args.out, args.base, CLI_LANG, args.session_id, args.session_name)
             bad = [c for c in res["citations"] if not c["verified"]]
             lines = [say("saved", path=res["path"]), say("n_citations", n=len(res["citations"])) + ", " + say("n_unverified", n=len(bad))]
             lines += citation_lines(bad)
             lines += [say("missing_section", name=name) for name in res["missing"]]
             lines += [say("missing_meta", name=name) for name in res["missing_meta"]]
-            emit(args, {"schema": SCHEMA, "path": res["path"], "citations": clean_result(res["citations"]), "missing_sections": res["missing"],
+            emit(args, {"schema": SCHEMA, "path": res["path"], "session": res["session"], "citations": clean_result(res["citations"]), "missing_sections": res["missing"],
                         "missing_meta": res["missing_meta"]}, "\n".join(lines))
             return 1 if bad else 0
         if args.cmd == "verify":

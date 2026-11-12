@@ -58,7 +58,7 @@ Uma nota de fim de sessão de onde uma sessão nova consegue continuar. Peça ao
 ```bash
 S=plugins/housekeeping/skills/handoff/scripts
 python3 -I $S/handoff.py collect                          # só os fatos do git
-python3 -I $S/handoff.py write --draft draft.md           # confere as citações e grava .handoff/<data>-<hora>.md
+python3 -I $S/handoff.py write --draft draft.md           # confere as citações e grava .handoff/<data>-<hora>_<sessão>.md
 python3 -I $S/handoff.py verify draft.md                  # confere as citações de qualquer nota, sem editá-la
 python3 -I $S/handoff.py resume                           # a nota mais recente e o que mudou desde então
 ```

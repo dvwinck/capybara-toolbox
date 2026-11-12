@@ -1,3 +1,4 @@
+import json
 import os
 import stat
 import tempfile
@@ -193,6 +194,84 @@ class NewestNoteTest(NoteCase):
         outside.write_text("secret\n", encoding="utf-8")
         os.symlink(outside, folder / "2026-10-14-090507.md")
         self.assertIsNone(ho.newest_note(folder))
+
+
+class SessionNameTest(NoteCase):
+    """The file name carries the session: the name the user gave it (/rename), else its id."""
+    SID = "ebc148a4-b6c0-4322-a105-a5c364b7eceb"
+
+    def setUp(self):
+        super().setUp()
+        self.config = self.tmp / "claude"
+        env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config), "CLAUDE_CODE_SESSION_ID": self.SID})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def transcript(self, *entries, sid=None):
+        folder = self.config / "projects" / "-some-project"
+        folder.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps(e) for e in entries]
+        (folder / ((sid or self.SID) + ".jsonl")).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def test_without_a_name_the_session_id_is_used(self):
+        self.assertEqual(Path(self.write()["path"]).name, "2026-10-14-090507_%s.md" % self.SID)
+
+    def test_the_name_set_with_rename_wins_and_the_last_one_counts(self):
+        self.transcript({"type": "ai-title", "aiTitle": "Automatic title"},
+                        {"type": "custom-title", "customTitle": "first name", "sessionId": self.SID},
+                        {"type": "user", "message": "custom-title is only text here"},
+                        {"type": "custom-title", "customTitle": "Cronograma V3: revisão!", "sessionId": self.SID})
+        res = self.write()
+        self.assertEqual(Path(res["path"]).name, "2026-10-14-090507_cronograma-v3-revisao.md")
+        self.assertEqual(res["session"], "cronograma-v3-revisao")
+
+    def test_the_automatic_title_is_not_a_name(self):
+        self.transcript({"type": "ai-title", "aiTitle": "Automatic title"})
+        self.assertEqual(Path(self.write()["path"]).name, "2026-10-14-090507_%s.md" % self.SID)
+
+    def test_an_explicit_name_and_id_win(self):
+        self.transcript({"type": "custom-title", "customTitle": "from rename"})
+        self.assertEqual(Path(self.write(session_name="Given Name")["path"]).name, "2026-10-14-090507_given-name.md")
+        self.assertEqual(Path(self.write(session_id="abc-123")["path"]).name, "2026-10-14-090507_abc-123.md")
+
+    def test_a_name_with_nothing_usable_falls_back_to_the_id(self):
+        self.transcript({"type": "custom-title", "customTitle": "/// ..."})
+        self.assertEqual(Path(self.write()["path"]).name, "2026-10-14-090507_%s.md" % self.SID)
+
+    def test_a_long_name_is_cut(self):
+        self.transcript({"type": "custom-title", "customTitle": "x" * 200})
+        self.assertEqual(Path(self.write()["path"]).name, "2026-10-14-090507_" + "x" * ho.LABEL_MAX + ".md")
+
+    def test_a_corrupt_transcript_line_is_skipped(self):
+        folder = self.config / "projects" / "-p"
+        folder.mkdir(parents=True)
+        (folder / (self.SID + ".jsonl")).write_text('{"type":"custom-title", broken\n{"type":"custom-title","customTitle":"ok"}\n',
+                                                     encoding="utf-8")
+        self.assertEqual(Path(self.write()["path"]).name, "2026-10-14-090507_ok.md")
+
+    def test_an_id_that_could_escape_a_glob_or_a_path_is_never_used(self):
+        for bad in ("../../etc", "*", "a/b", "x" * 80):
+            self.write(session_id=bad)
+        names = sorted(p.name for p in (self.repo / ".handoff").iterdir())
+        self.assertEqual(names, ["2026-10-14-090507-2.md", "2026-10-14-090507-3.md", "2026-10-14-090507-4.md", "2026-10-14-090507.md"])
+
+    def test_outside_claude_code_the_name_is_the_time_only(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CLAUDE_CODE_SESSION_ID")
+            self.assertEqual(Path(self.write()["path"]).name, "2026-10-14-090507.md")
+
+    def test_two_notes_of_one_session_in_the_same_second(self):
+        names = [Path(self.write(session_name="s")["path"]).name for _ in range(2)]
+        self.assertEqual(names, ["2026-10-14-090507_s.md", "2026-10-14-090507-2_s.md"])
+
+    def test_resume_finds_the_newest_named_note(self):
+        folder = self.repo / ".handoff"
+        folder.mkdir()
+        for name in ("2026-10-14-090507_old-name.md", "2026-10-14-090508_b.md", "2026-10-14-090508_a.md", "2026-10-14-090508-2_a.md"):
+            (folder / name).write_text("# n\n", encoding="utf-8")
+        self.assertEqual(ho.newest_note(folder).name, "2026-10-14-090508-2_a.md")
+        (folder / "2026-10-14-090508-2_a.md").unlink()
+        self.assertEqual(ho.newest_note(folder).name, "2026-10-14-090508_b.md")
 
 
 class ResumeTest(NoteCase):
