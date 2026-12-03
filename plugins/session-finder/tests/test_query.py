@@ -73,12 +73,23 @@ class QueryTests(SFCase):
         self.assertEqual(self.sf.date_range("@3/12", NOW), (d(2025, 12, 3), d(2025, 12, 4)))
         self.assertEqual(self.sf.date_range("@29/02", NOW), (d(2024, 2, 29), d(2024, 3, 1)))
 
-    def test_ranges_mix_months_and_days_and_may_be_written_backwards(self):
+    def test_ranges_mix_months_and_days(self):
         self.assertEqual(self.sf.date_range("@out..nov", NOW), (d(2026, 10, 1), d(2026, 12, 1)))
         self.assertEqual(self.sf.date_range("@2026-10..15/11", NOW), (d(2026, 10, 1), d(2026, 11, 16)))
-        self.assertEqual(self.sf.date_range("@20/11..10/11", NOW), (d(2026, 11, 10), d(2026, 11, 21)))
         self.assertEqual(self.sf.date_range("@10/12..05/01", NOW), (d(2025, 12, 10), d(2026, 1, 6)))
         self.assertEqual(self.sf.date_range("@ontem..hoje", NOW), (d(2026, 12, 1), d(2026, 12, 3)))
+
+    def test_a_backwards_range_moves_a_start_without_a_year_back_one_year(self):
+        self.assertEqual(self.sf.date_range("@nov..jan", NOW), (d(2025, 11, 1), d(2026, 2, 1)))
+        self.assertEqual(self.sf.date_range("@20/11..10/11", NOW), (d(2025, 11, 20), d(2026, 11, 11)))
+        self.assertEqual(self.sf.date_range("@nov..2026-01", NOW), (d(2025, 11, 1), d(2026, 2, 1)))
+
+    def test_a_range_still_backwards_is_not_a_date(self):
+        for tok in ("@2026-11..2025-01", "@20/11/2026..10/11/2026", "@2026-11-20..10/11", "@nov..2024-01",
+                    "@hoje..ontem"):
+            self.assertIsNone(self.sf.date_range(tok, NOW), tok)
+        q = self.sf.parse_query("cpi @2026-11..2025-01", NOW)
+        self.assertEqual((q.since, q.errors), (None, ["not a date: @2026-11..2025-01"]))
 
     def test_the_later_date_token_wins(self):
         q = self.sf.parse_query("cpi @hoje @nov", NOW)

@@ -947,10 +947,17 @@ def _part_range(part: str, now: datetime):
     return None
 
 
+def _yearless(part: str) -> bool:
+    """Whether a day or month form leaves its year to be guessed (a month name or `dd/mm`)."""
+    part = part.strip().lower()
+    return _unaccent(part) in MONTHS or re.fullmatch(r"%s{1,2}/%s{1,2}" % (DIGITS, DIGITS), part, re.ASCII) is not None
+
+
 def date_range(token: str, now: datetime):
     """The (start inclusive, end exclusive) a date token means, in the zone of `now`, or None when it is not a
     date. Day-month order is dd/mm. `@<n>d|w|m` is a window ending at `now`; `A..B` is from the start of A to
-    the end of B (written backwards, it is swapped). Never raises."""
+    the end of B. When B ends before A starts and A has no year (`@nov..jan` in December), A is the occurrence
+    before the one guessed (a year back); a range still backwards is not a date, never swapped. Never raises."""
     try:
         text = token[1:] if token.startswith("@") else token
         text = text.strip().lower()
@@ -963,12 +970,279 @@ def date_range(token: str, now: datetime):
             first, last = _part_range(left, now), _part_range(right, now)
             if first is None or last is None:
                 return None
-            if last[1] <= first[0]:
-                first, last = last, first
+            if last[1] <= first[0] and _yearless(left):
+                first = _part_range(left, first[0] - timedelta(microseconds=1))
+            if first is None or last[1] <= first[0]:
+                return None
             return first[0], last[1]
         return _part_range(text, now)
     except (ValueError, OverflowError):
         return None
+
+
+# ---------------------------------------------------------------- search
+
+HL_ON = "\x01"  # marks the start of a match in a snippet (the presentation turns it into a highlight)
+HL_OFF = "\x02"  # and its end
+ELLIPSIS = "…"
+SNIPPET_TOKENS = 12  # tokens of context in an FTS5 snippet
+LIKE_SNIPPET = 80  # characters of context in a snippet without FTS5
+MAX_ALTERNATIVES = 5  # vocabulary terms a word with no match is widened to
+
+
+@dataclass
+class Hit:
+    """One session that matches a query. The snippet is the message that matches the most groups, with HL_ON and
+    HL_OFF around each match; `snippet_role` is its role ("user", "claude" or "tool"), None without a snippet.
+    `match_ts` and `match_offset` are that message's; `score` is its bm25 (lower is better; 0.0 without FTS5);
+    `also` lists the words a typo was widened to."""
+    meta: dict
+    snippet: str = ""
+    snippet_role: Optional[str] = None
+    match_ts: Optional[float] = None
+    match_offset: Optional[int] = None
+    score: float = 0.0
+    also: list = field(default_factory=list)
+
+
+def fold(text) -> str:
+    """Text as the search compares it: NFKD, combining marks dropped, lower case."""
+    if not isinstance(text, str):
+        return ""
+    if text.isascii():  # most of a transcript; the LIKE fallback calls this once per message
+        return text.lower()
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c)).lower()
+
+
+def within_edit(a: str, b: str, k: int) -> bool:
+    """Whether the Levenshtein distance between a and b is at most k (a band of the table, stopping as soon as a
+    row has nothing within k)."""
+    if abs(len(a) - len(b)) > k:
+        return False
+    if len(a) > len(b):
+        a, b = b, a
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        current = [i] + [k + 1] * len(b)
+        for j in range(max(1, i - k), min(len(b), i + k) + 1):
+            current[j] = min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (ca != b[j - 1]))
+        if min(current) > k:
+            return False
+        previous = current
+    return previous[len(b)] <= k
+
+
+def _has_word(text: str) -> bool:
+    """Whether the text has a letter or a digit, the only characters the full-text index keeps."""
+    return any(unicodedata.category(c)[0] in "LN" for c in text)
+
+
+def _vocab_has_prefix(index: "Index", term: str) -> bool:
+    row = index.conn.execute("SELECT term FROM messages_vocab WHERE term >= ? LIMIT 1", (term,)).fetchone()
+    return row is not None and row[0].startswith(term)
+
+
+def expand_word(index: "Index", word: str) -> list:
+    """Up to MAX_ALTERNATIVES vocabulary terms within edit distance 1 of the word (2 from 8 letters on), not the
+    word itself, the closest first and, at the same distance, the most frequent. Empty without FTS5."""
+    if not index.fts:
+        return []
+    term = fold(word)
+    k = 2 if len(term) >= 8 else 1
+    found = []
+    for candidate, docs in index.conn.execute("SELECT term, doc FROM messages_vocab"):
+        if candidate == term or abs(len(candidate) - len(term)) > k or not within_edit(term, candidate, k):
+            continue
+        found.append((1 if k == 1 or within_edit(term, candidate, 1) else 2, -docs, candidate))
+    return [candidate for _, _, candidate in sorted(found)[:MAX_ALTERNATIVES]]
+
+
+def _fts_string(text: str) -> str:
+    """An FTS5 string: inside double quotes nothing is syntax, and a double quote is written twice."""
+    return '"%s"' % text.replace('"', '""')
+
+
+def _like_pattern(text: str) -> str:
+    needle = fold(text).strip()
+    needle = re.sub(r"^\W+|\W+$", "", needle)  # `(cpi` and `cpi,` look for cpi, as the full-text index does
+    return "%" + re.sub(r"([\\%_])", r"\\\1", needle) + "%"
+
+
+def _register_fold(conn) -> None:
+    try:
+        conn.create_function("fold", 1, fold, deterministic=True)
+    except (TypeError, sqlite3.NotSupportedError):  # an SQLite older than 3.8.3
+        conn.create_function("fold", 1, fold)
+
+
+def _groups(index: "Index", query: Query) -> tuple:
+    """(groups, alternatives): one FTS5 expression (or, without FTS5, one LIKE pattern) per word and phrase that
+    has something to look for, and the words a typo was widened to."""
+    groups, also = [], []
+    for text, is_word in [(w, True) for w in query.words] + [(p, False) for p in query.phrases]:
+        if not _has_word(text):
+            continue  # only punctuation: nothing the index could find
+        if not index.fts:
+            groups.append(_like_pattern(text))
+            continue
+        expr = _fts_string(text) + ("*" if is_word else "")
+        term = fold(text)
+        if is_word and term.isalnum() and not _vocab_has_prefix(index, term):
+            alternatives = expand_word(index, text)
+            expr = " OR ".join([expr] + [_fts_string(a) for a in alternatives])
+            also.extend(a for a in alternatives if a not in also)
+        groups.append("(%s)" % expr)
+    return groups, also
+
+
+def _matches(index: "Index", groups: list, since: Optional[float], until: Optional[float]) -> dict:
+    """{key: [groups matched, is conversation, ts, id, offset, role]} for the best message of each session in
+    which every group matches a message (in [since, until) when given). One query per group."""
+    if index.fts:
+        sql = ("SELECT m.key, m.id, m.role, m.ts, m.offset FROM messages_fts"
+               " JOIN messages m ON m.id = messages_fts.rowid WHERE messages_fts MATCH ?")
+    else:
+        sql = "SELECT key, id, role, ts, offset FROM messages WHERE fold(text) LIKE ? ESCAPE '\\'"
+    dated = " AND %sts >= ? AND %sts < ?" % (("m.", "m.") if index.fts else ("", ""))
+    keys, rows = None, {}  # {key: {id: the list described above}}
+    for group in groups:
+        args = (group,) if since is None else (group, since, until)
+        seen = {}
+        for key, mid, role, ts, offset in index.conn.execute(sql + (dated if since is not None else ""), args):
+            if keys is not None and key not in keys:
+                continue
+            seen.setdefault(key, {})[mid] = (role, ts, offset)
+        keys = set(seen) if keys is None else keys & set(seen)
+        for key in keys:
+            messages = rows.setdefault(key, {})
+            for mid, (role, ts, offset) in seen[key].items():
+                entry = messages.get(mid)
+                if entry is None:
+                    messages[mid] = [1, role != "tool", ts if ts is not None else -math.inf, mid, offset, role]
+                else:
+                    entry[0] += 1
+        if not keys:
+            return {}
+    # most groups, then a conversation message before a tool line, then the latest
+    return {key: max(rows[key].values(), key=lambda e: e[:4]) for key in keys}
+
+
+def _fts_details(index: "Index", groups: list, mids: list, snippets: bool) -> dict:
+    """{message id: (bm25, snippet or None)} for the given messages, in one query. The bm25 is the one of all the
+    groups together (the sum of each group's). `+rowid` keeps the id list away from FTS5, which would otherwise
+    run the whole query once per id (rebuilding each prefix doclist every time); here it runs once."""
+    if not mids:
+        return {}
+    cols = ", snippet(messages_fts, 0, ?, ?, ?, ?)" if snippets else ""
+    args = (HL_ON, HL_OFF, ELLIPSIS, SNIPPET_TOKENS) if snippets else ()
+    sql = "SELECT rowid, bm25(messages_fts)%s FROM messages_fts WHERE messages_fts MATCH ? AND +rowid IN (%s)" % (
+        cols, ",".join(str(int(mid)) for mid in mids))
+    return {row[0]: (row[1], row[2] if snippets else None)
+            for row in index.conn.execute(sql, args + (" OR ".join(groups),))}
+
+
+def _like_snippet(index: "Index", groups: list, mid: int) -> str:
+    """LIKE_SNIPPET characters around the first match in the message, with the match marked."""
+    row = index.conn.execute("SELECT text FROM messages WHERE id = ?", (mid,)).fetchone()
+    text = row[0] if row and isinstance(row[0], str) else ""
+    folded, origin = [], []  # the folded text, and for each of its characters the index in `text`
+    for i, ch in enumerate(text):
+        piece = fold(ch)
+        folded.append(piece)
+        origin.extend([i] * len(piece))
+    folded = "".join(folded)
+    needles = [re.sub(r"\\([\\%_])", r"\1", g[1:-1]) for g in groups]
+    spots = [(folded.find(n), n) for n in needles if n and folded.find(n) >= 0]
+    if not spots:
+        return text[:LIKE_SNIPPET]
+    at, needle = min(spots)
+    start, end = origin[at], origin[at + len(needle) - 1] + 1
+    left = max(0, min(start - (LIKE_SNIPPET - (end - start)) // 2, len(text) - LIKE_SNIPPET))
+    right = min(len(text), max(left + LIKE_SNIPPET, end))
+    return "".join((ELLIPSIS if left > 0 else "", text[left:start], HL_ON, text[start:end], HL_OFF, text[end:right],
+                    ELLIPSIS if right < len(text) else ""))
+
+
+def _visible(meta: dict, query: Query, show_hidden: bool, running: Optional[dict]) -> bool:
+    run = running or {}
+    if not show_hidden and (meta.get("stub") or getattr(run.get(meta.get("id")), "kind", None) == "bg"):
+        return False
+    repo = query.filters.get("repo")
+    if repo and not any(repo.lower() in place.lower() for place in (meta.get("home"), meta.get("folder")) if place):
+        return False
+    branch = query.filters.get("branch")
+    if branch and not any(branch in b for b in meta.get("branches") or ()):
+        return False
+    if "running" in query.flags and meta.get("id") not in run:
+        return False
+    if "sdk" in query.flags and not (meta.get("entrypoint") or "").startswith("sdk-"):
+        return False
+    return not ("pr" in query.flags and not meta.get("prs"))
+
+
+def _epoch(moment: Optional[datetime]) -> Optional[float]:
+    return None if moment is None else moment.timestamp()
+
+
+def search(index: "Index", query: Query, order: str = "time", limit: int = 500, show_hidden: bool = False,
+           running: Optional[dict] = None) -> list:
+    """The sessions a query finds, as Hits, at most `limit`. With words or phrases a session matches when each of
+    them is in at least one of its messages (all inside the date range when there is one) and is placed at the
+    best message; with a date alone, when its activity span overlaps the range; with nothing, every session.
+    Stubs and background sessions (`running`) are left out unless `show_hidden`. Order "time" is the most recent
+    match (or activity) first; "relevance" is the most groups in one message first, then the best bm25."""
+    if not index.fts:
+        _register_fold(index.conn)
+    groups, also = _groups(index, query)
+    since, until = _epoch(query.since), _epoch(query.until)
+    metas = {key: json.loads(meta) for key, meta in index.conn.execute("SELECT key, meta FROM files")}
+    best = {}
+    if groups:
+        best = _matches(index, groups, since, until)
+        candidates = [metas[key] for key in best if key in metas]
+    elif since is not None:
+        candidates = [m for m in metas.values() if m.get("first_ts") is not None and m.get("last_ts") is not None
+                      and m["first_ts"] < until and m["last_ts"] >= since]
+    else:
+        candidates = list(metas.values())
+    found = []  # (hit, groups matched by its best message, that message's id)
+    for meta in candidates:
+        if not _visible(meta, query, show_hidden, running):
+            continue
+        entry = best.get(meta["key"])
+        if entry is None:
+            found.append((Hit(meta=meta), 0, None))
+            continue
+        count, _, ts, mid, offset, role = entry
+        hit = Hit(meta=meta, snippet_role=role, match_ts=None if ts == -math.inf else ts, match_offset=offset,
+                  also=list(also))
+        found.append((hit, count, mid))
+
+    def when(item):
+        hit = item[0]
+        moment = hit.match_ts if hit.match_ts is not None else hit.meta.get("last_ts")
+        return -math.inf if moment is None else moment
+
+    found.sort(key=lambda item: item[0].meta["key"])
+    found.sort(key=when, reverse=True)
+    if order == "relevance" and groups:
+        if index.fts:  # the score of every candidate is needed before the cut
+            scores = _fts_details(index, groups, [mid for _, _, mid in found], snippets=False)
+            for hit, _, mid in found:
+                hit.score = float(scores.get(mid, (0.0,))[0])
+        found.sort(key=lambda item: (-item[1], item[0].score))
+    found = found[:max(limit, 0)]
+    mids = [mid for _, _, mid in found if mid is not None]
+    if index.fts:
+        details = _fts_details(index, groups, mids, snippets=True)
+        for hit, _, mid in found:
+            if mid in details:
+                hit.score, hit.snippet = float(details[mid][0]), details[mid][1] or ""
+    else:
+        for hit, _, mid in found:
+            if mid is not None:
+                hit.snippet = _like_snippet(index, groups, mid)
+    return [hit for hit, _, _ in found]
 
 
 # ---------------------------------------------------------------- command line
