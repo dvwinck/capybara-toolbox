@@ -22,6 +22,9 @@ except ImportError:  # pragma: no cover - not POSIX, or no curses
 
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][0-9A-Za-z]|\x1b[=>]")
 F5, F10, ENTER, RIGHT = b"\x1b[15~", b"\x1b[21~", b"\r", b"\x1bOC"  # as xterm sends them with the keypad on
+# Keys are sent only once the session's row is on screen: the first frame (footer included) can come before the
+# background index has filled the list, and a key read then has no session to act on.
+BILLING, REPORT = "deploy the billing", "gerar o relat"  # the start of each title (`?` for the accent under LANG=C)
 WAIT = 30.0  # seconds; generous for a slow CI machine, a normal run takes about one
 
 
@@ -39,8 +42,11 @@ class BrowserUnderATerminalTest(SFCase):
         write_session(self.cdir, folder_for(self.other), SID_2, [
             user("deploy the billing service", ts="2026-11-25T10:02:00.000Z", cwd=self.other),
             assistant("Deployed.", ts="2026-11-25T10:05:00.000Z")])
-        began = subprocess.run(["ps", "-o", "lstart=", "-p", str(os.getpid())], capture_output=True, text=True,
-                               env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout.strip()
+        try:
+            began = subprocess.run(["ps", "-o", "lstart=", "-p", str(os.getpid())], capture_output=True, text=True,
+                                   env=dict(os.environ, LC_ALL="C", TZ="UTC"), timeout=10).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            began = ""
         if not began:
             self.skipTest("ps cannot tell when this process started")
         (self.cdir / "sessions").mkdir()
@@ -112,7 +118,7 @@ class BrowserUnderATerminalTest(SFCase):
 
     def test_a_session_open_elsewhere_is_not_resumed_by_enter(self):
         self.start("--query", "billing")
-        self.wait_for("F10 quit")
+        self.wait_for(BILLING)
         os.write(self.master, F5)
         self.wait_for("Resume anyway")
         os.write(self.master, ENTER + F10)  # Cancel is the default; then quit (keys are read in order)
@@ -121,7 +127,7 @@ class BrowserUnderATerminalTest(SFCase):
 
     def test_fork_resumes_a_new_session_from_it(self):
         self.start("--query", "billing")
-        self.wait_for("F10 quit")
+        self.wait_for(BILLING)
         os.write(self.master, F5)
         self.wait_for("Resume anyway")
         os.write(self.master, RIGHT + ENTER)
@@ -130,7 +136,7 @@ class BrowserUnderATerminalTest(SFCase):
 
     def test_an_ordinary_session_resumes_from_its_directory_in_a_small_window(self):
         self.start("--query", "relatório", cols=40, rows=10, LANG="C", LC_ALL="C", NO_COLOR="1")
-        self.wait_for("Enter/F3 view")  # the rest of the footer does not fit in 40 columns
+        self.wait_for(REPORT)
         os.write(self.master, F5)
         self.assertEqual(self.finish(), 0)
         self.assertEqual(self.ran_with(), [self.app, "--resume", SID_1])
@@ -140,7 +146,7 @@ class BrowserUnderATerminalTest(SFCase):
             {"pid": 1, "sessionId": SID_1, "cwd": self.app, "procStart": "x", "kind": "interactive",
              "pidDomain": "container"}))
         self.start("--query", "relatório")
-        self.wait_for("F10 quit")
+        self.wait_for(REPORT)
         os.write(self.master, F5)
         self.wait_for("Resume anyway")
         os.write(self.master, ENTER + F10)

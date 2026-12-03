@@ -414,6 +414,32 @@ class IndexTests(IndexCase):
         first.conn.execute("ROLLBACK")
         self.assertEqual(second.update(self.cdir), counts(added=1))
 
+    def test_an_update_stopped_between_files_keeps_what_it_finished(self):
+        sids = ["%d%s" % (n, SID_1[1:]) for n in range(1, 6)]
+        for n, sid in enumerate(sids):
+            write_session(self.cdir, APP, sid, [user("prompt %d" % n), assistant("answer %d" % n, ts=TS1)])
+        keys = sorted(key_of(APP, sid) for sid in sids)
+        idx = self.open()
+        done = []
+        result = idx.update(self.cdir, progress=lambda d, t: done.append(d), should_stop=lambda: len(done) >= 2)
+        self.assertEqual(result, counts(added=2))
+        other = self.open()  # another connection sees it: committed, not pending
+        self.assertEqual([r[0] for r in other.conn.execute("SELECT key FROM files ORDER BY key")], keys[:2])
+        for key in keys[:2]:
+            self.assertEqual(len(self.texts(other, key)), 2)
+        self.assertEqual(idx.update(self.cdir), counts(added=3))  # the rest, and nothing twice
+        self.assertEqual([r[0] for r in idx.conn.execute("SELECT key FROM files ORDER BY key")], keys)
+        for key in keys:
+            self.assertEqual(len(self.texts(idx, key)), 2, key)
+        self.assertEqual(idx.update(self.cdir), counts())
+
+    def test_a_stop_asked_before_the_first_file_changes_nothing(self):
+        write_session(self.cdir, APP, SID_1, [user("prompt")])
+        idx = self.open()
+        self.assertEqual(idx.update(self.cdir, should_stop=lambda: True), counts())
+        self.assertEqual(idx.conn.execute("SELECT count(*) FROM files").fetchone()[0], 0)
+        self.assertEqual(idx.update(self.cdir), counts(added=1))
+
     def test_without_fts5_the_index_still_works(self):
         write_session(self.cdir, APP, SID_1, [user("plain prompt"), assistant("plain reply")])
         idx = self.open(fts=False)

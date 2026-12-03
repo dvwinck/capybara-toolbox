@@ -873,10 +873,13 @@ class Index:
 
     # -- updating
 
-    def update(self, cdir: Path, progress=None) -> dict:
+    def update(self, cdir: Path, progress=None, should_stop=None) -> dict:
         """Bring the index up to date with `cdir`: new transcripts are read whole, grown ones from where reading
         stopped, rewritten ones again from the start, and vanished ones are dropped; then the prompt history.
-        One transaction: when another writer holds the index, nothing changes and `busy` is True."""
+        One transaction: when another writer holds the index, nothing changes and `busy` is True; an error rolls
+        everything back. `should_stop()`, asked before each transcript, ends the run there: the transcripts
+        already read are committed (each is whole) and the rest, the removals and the history wait for the next
+        run, which goes on from there."""
         cdir = Path(cdir)
         counts = {"added": 0, "appended": 0, "rebuilt": 0, "removed": 0, "history": 0, "busy": False}
         try:
@@ -891,6 +894,10 @@ class Index:
             known = {row[0]: row for row in self.conn.execute(
                 "SELECT key, inode, size, mtime_ns, offset, state FROM files WHERE key LIKE 'projects/%'")}
             for done, key in enumerate(sorted(found), 1):
+                if should_stop is not None and should_stop():
+                    self.conn.execute("COMMIT")
+                    self._private()
+                    return counts
                 kind = self._transcript(key, found[key], known.get(key))
                 if kind:
                     counts[kind] += 1
@@ -2191,10 +2198,6 @@ def tail_fit(text: str, width: int, encoding: str = "utf-8") -> str:
     return text
 
 
-class _Cancelled(Exception):
-    """The browser is closing: the background update stops (its transaction is rolled back)."""
-
-
 class IndexJob:
     """`Index.update` in a thread of its own, with its own Index (a SQLite connection belongs to the thread
     that opened it). It never touches curses; the main loop reads `snapshot()`."""
@@ -2214,13 +2217,13 @@ class IndexJob:
             return self.state
 
     def cancel(self, wait: float = BUSY_TIMEOUT + 1) -> None:
+        """Ask the update to stop after the transcript it is reading (what it finished is kept) and wait a moment
+        for it; a thread still reading one huge file is left to the end of the process."""
         self.stop.set()
         if self.thread.is_alive():
             self.thread.join(wait)
 
     def _progress(self, done: int, total: int) -> None:
-        if self.stop.is_set():
-            raise _Cancelled()
         with self.lock:
             self.state = (done, total, False, None, None)
 
@@ -2229,11 +2232,9 @@ class IndexJob:
         try:
             idx = Index(index_path(self.cdir))
             try:
-                counts = idx.update(self.cdir, self._progress)
+                counts = idx.update(self.cdir, self._progress, should_stop=self.stop.is_set)
             finally:
                 idx.close()
-        except _Cancelled:
-            pass
         except Exception as exc:  # a thread must not print over the screen: the main loop shows it
             error = safe(str(exc))[:ERROR_TOKEN_LIMIT * 4]
         with self.lock:
