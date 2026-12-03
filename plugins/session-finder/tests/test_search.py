@@ -150,6 +150,24 @@ class SearchTests(SearchCase):
         self.assertEqual(self.ids("(cpi"), [PT])
         self.assertEqual(self.ids("NEAR cpi"), [])  # NEAR is a word to find, and no session has it
 
+    def test_control_characters_and_lone_surrogates_in_the_query_are_data(self):
+        nul, surrogate = "cpi" + chr(0), "cpi" + chr(0xDCFF)  # a curses Ctrl-@, a non-UTF-8 byte from argv
+        for text in (nul, surrogate, '"%s"' % nul, '"%s"' % surrogate, chr(0), chr(0xDCFF)):
+            for idx in (self.idx, self.open("plain.sqlite", fts=False)):
+                with self.subTest(text=ascii(text), fts=idx.fts):
+                    self.assertIsInstance(self.find(text, idx), list)
+        for idx in (self.idx, self.open("plain.sqlite", fts=False)):
+            for text in (nul, surrogate):
+                with self.subTest(text=ascii(text), fts=idx.fts):
+                    self.assertEqual(self.ids(text, idx), [PT])
+
+    @unittest.skipUnless(HAS_FTS5, "needs FTS5")
+    def test_a_word_shorter_than_four_letters_is_not_widened(self):
+        self.assertEqual(self.sf.expand_word(self.idx, "cpx"), [])
+        self.assertEqual(self.ids("cpx"), [])
+        self.assertEqual(self.ids("\u03a3"), [])  # a Greek capital sigma used to match every session through "a"
+        self.assertEqual(self.sf.expand_word(self.idx, "erra"), ["erro"])
+
     def test_the_like_fallback_gives_the_same_sessions(self):
         plain = self.open("plain.sqlite", fts=False)
         self.assertFalse(plain.fts)

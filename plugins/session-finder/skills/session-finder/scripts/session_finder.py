@@ -947,17 +947,21 @@ def _part_range(part: str, now: datetime):
     return None
 
 
-def _yearless(part: str) -> bool:
-    """Whether a day or month form leaves its year to be guessed (a month name or `dd/mm`)."""
+def _yearless_month(part: str) -> Optional[int]:
+    """The month of a day or month form that leaves its year to be guessed (a month name or `dd/mm`), else None."""
     part = part.strip().lower()
-    return _unaccent(part) in MONTHS or re.fullmatch(r"%s{1,2}/%s{1,2}" % (DIGITS, DIGITS), part, re.ASCII) is not None
+    if _unaccent(part) in MONTHS:
+        return MONTHS[_unaccent(part)]
+    found = re.fullmatch(r"%s{1,2}/(%s{1,2})" % (DIGITS, DIGITS), part, re.ASCII)
+    return int(found.group(1)) if found else None
 
 
 def date_range(token: str, now: datetime):
     """The (start inclusive, end exclusive) a date token means, in the zone of `now`, or None when it is not a
     date. Day-month order is dd/mm. `@<n>d|w|m` is a window ending at `now`; `A..B` is from the start of A to
-    the end of B. When B ends before A starts and A has no year (`@nov..jan` in December), A is the occurrence
-    before the one guessed (a year back); a range still backwards is not a date, never swapped. Never raises."""
+    the end of B. When B ends before A starts, both have no year and A's month is later than B's, the range
+    crosses New Year (`@nov..jan` in December) and A is the occurrence before the one guessed (a year back); any
+    other backwards range is not a date, never swapped. Never raises."""
     try:
         text = token[1:] if token.startswith("@") else token
         text = text.strip().lower()
@@ -970,7 +974,8 @@ def date_range(token: str, now: datetime):
             first, last = _part_range(left, now), _part_range(right, now)
             if first is None or last is None:
                 return None
-            if last[1] <= first[0] and _yearless(left):
+            months = _yearless_month(left), _yearless_month(right)
+            if last[1] <= first[0] and None not in months and months[0] > months[1]:
                 first = _part_range(left, first[0] - timedelta(microseconds=1))
             if first is None or last[1] <= first[0]:
                 return None
@@ -988,6 +993,7 @@ ELLIPSIS = "…"
 SNIPPET_TOKENS = 12  # tokens of context in an FTS5 snippet
 LIKE_SNIPPET = 80  # characters of context in a snippet without FTS5
 MAX_ALTERNATIVES = 5  # vocabulary terms a word with no match is widened to
+MIN_EXPAND = 4  # shorter words are never widened (one letter off a 1-3 letter word is almost any short word)
 
 
 @dataclass
@@ -1044,10 +1050,11 @@ def _vocab_has_prefix(index: "Index", term: str) -> bool:
 
 def expand_word(index: "Index", word: str) -> list:
     """Up to MAX_ALTERNATIVES vocabulary terms within edit distance 1 of the word (2 from 8 letters on), not the
-    word itself, the closest first and, at the same distance, the most frequent. Empty without FTS5."""
-    if not index.fts:
-        return []
+    word itself, the closest first and, at the same distance, the most frequent. Empty without FTS5 and for a
+    word shorter than MIN_EXPAND."""
     term = fold(word)
+    if not index.fts or len(term) < MIN_EXPAND:
+        return []
     k = 2 if len(term) >= 8 else 1
     found = []
     for candidate, docs in index.conn.execute("SELECT term, doc FROM messages_vocab"):
@@ -1080,6 +1087,7 @@ def _groups(index: "Index", query: Query) -> tuple:
     has something to look for, and the words a typo was widened to."""
     groups, also = [], []
     for text, is_word in [(w, True) for w in query.words] + [(p, False) for p in query.phrases]:
+        text = safe(text)  # a NUL would end an FTS5 string, and a lone surrogate cannot be bound
         if not _has_word(text):
             continue  # only punctuation: nothing the index could find
         if not index.fts:
