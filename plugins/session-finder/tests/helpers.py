@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,6 +24,22 @@ SID_1 = "11111111-1111-4111-8111-111111111111"
 SID_2 = "22222222-2222-4222-8222-222222222222"
 SID_3 = "33333333-3333-4333-8333-333333333333"
 TS0 = "2026-11-26T17:02:00.000Z"
+
+
+def _probe_fts5():
+    """Whether this Python's SQLite has FTS5 with the tokenizer the index uses (checked without the script)."""
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE VIRTUAL TABLE t USING fts5(text, tokenize='unicode61 remove_diacritics 2')")
+        conn.execute("CREATE VIRTUAL TABLE v USING fts5vocab(t, 'row')")
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+HAS_FTS5 = _probe_fts5()
 
 
 def load_module(path, name):

@@ -25,6 +25,8 @@ import json
 import math
 import os
 import re
+import sqlite3
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -373,6 +375,422 @@ class MetaBuilder:
             "first_prompt": s["first_prompt"], "last_prompt": s["last_prompt"],
             "stub": s["messages"] == 0, "history_only": False,
         }
+
+
+# ---------------------------------------------------------------- index
+
+BUSY_TIMEOUT = 2.0  # seconds a writer waits for another one before update() reports busy
+TOOL_SUMMARY = 200  # characters kept of a tool call's summary
+SUMMARY_FIELDS = ("command", "file_path", "path", "pattern", "url", "description")
+HISTORY = "history.jsonl"  # the prompt history, and its key in `info`
+HISTORY_KEY = "history:"  # prefix of the key of a session known only from the prompt history
+_SLASH_RE = re.compile(r"/[A-Za-z0-9][\w:-]*(?:\s|$)")  # `/clear`, `/resume ID`; not a path such as `/tmp/x`
+
+TABLES_SQL = (
+    "CREATE TABLE info(k TEXT PRIMARY KEY, v TEXT)",
+    "CREATE TABLE files(key TEXT PRIMARY KEY, sid TEXT, inode INTEGER, size INTEGER, mtime_ns INTEGER,"
+    " offset INTEGER, state TEXT, meta TEXT, last_ts REAL)",
+    "CREATE TABLE messages(id INTEGER PRIMARY KEY, key TEXT, ts REAL, role TEXT, offset INTEGER, text TEXT)",
+    "CREATE INDEX messages_key ON messages(key)",
+)
+FTS_SQL = (  # the external-content table and its triggers, as in the SQLite FTS5 documentation
+    "CREATE VIRTUAL TABLE messages_fts USING fts5(text, content='messages', content_rowid='id',"
+    " tokenize='unicode61 remove_diacritics 2')",
+    "CREATE VIRTUAL TABLE messages_vocab USING fts5vocab(messages_fts, 'row')",
+    "CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN"
+    " INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text); END",
+    "CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN"
+    " INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.id, old.text); END",
+    "CREATE TRIGGER messages_au AFTER UPDATE ON messages BEGIN"
+    " INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.id, old.text);"
+    " INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text); END",
+)
+
+
+def index_path(cdir: Path) -> Path:
+    return tool_dir(cdir) / "index.sqlite"
+
+
+def has_fts5(conn) -> bool:
+    """True when this SQLite can build the full-text tables the index uses: FTS5 with the unicode61 tokenizer
+    that removes diacritics, and fts5vocab. Probed with temporary tables, so the database is not touched."""
+    try:
+        conn.execute("CREATE VIRTUAL TABLE temp.sf_probe USING fts5(text, tokenize='unicode61 remove_diacritics 2')")
+    except sqlite3.Error:
+        return False
+    try:
+        conn.execute("CREATE VIRTUAL TABLE temp.sf_probe_vocab USING fts5vocab(sf_probe, 'row')")
+        conn.execute("SELECT count(*) FROM temp.sf_probe_vocab").fetchone()
+        return True
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.execute("DROP TABLE IF EXISTS temp.sf_probe_vocab")
+        conn.execute("DROP TABLE IF EXISTS temp.sf_probe")
+
+
+def tool_line(block: dict) -> str:
+    """`name: summary` for a tool call, the summary being the first present of SUMMARY_FIELDS in its input
+    (capped); the bare name when none is."""
+    name = block["name"]
+    given = block.get("input")
+    given = given if isinstance(given, dict) else {}
+    summary = next((v for v in (given.get(f) for f in SUMMARY_FIELDS) if _text(v) and v.strip()), None)
+    return "%s: %s" % (name, summary[:TOOL_SUMMARY]) if summary else name
+
+
+def index_entries(record: dict) -> list:
+    """The searchable (role, text) pairs of one record: a real prompt ("user"), each text block of a main-chain
+    assistant record ("claude") and each of its tool calls ("tool"). Nothing from thinking, tool results,
+    attachments, meta or sidechain records."""
+    text = prompt_text(record)
+    if text is not None:
+        return [("user", text)]
+    if record.get("type") != "assistant" or record.get("isMeta") or record.get("isSidechain"):
+        return []
+    entries = []
+    for block in content_blocks(record):
+        kind = block.get("type")
+        if kind == "text" and _text(block.get("text")) and block["text"].strip():
+            entries.append(("claude", block["text"]))
+        elif kind == "tool_use" and _text(block.get("name")):
+            entries.append(("tool", tool_line(block)))
+    return entries
+
+
+def _unchanged(st, inode, size, mtime_ns) -> bool:
+    return (st.st_ino, st.st_size, st.st_mtime_ns) == (inode, size, mtime_ns)
+
+
+def _grown(path, st, inode, size, offset) -> bool:
+    """Whether a file only grew since it was read up to `offset`: same inode, not smaller than it was, and the
+    byte before the offset still ends a line. Anything else means it was rewritten and is read whole."""
+    if None in (inode, size, offset) or st.st_ino != inode or st.st_size < max(size, offset):
+        return False
+    if offset == 0:
+        return True
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(offset - 1)
+            return fh.read(1) == b"\n"
+    except OSError:
+        return False
+
+
+def scan_transcripts(cdir: Path) -> dict:
+    """{key: (path, folder, sid, stat)} for every regular `projects/<folder>/<uuid>.jsonl` (symlinks, whether
+    to a folder or to a file, are skipped)."""
+    found = {}
+    try:
+        folders = list(os.scandir(cdir / "projects"))
+    except OSError:
+        return found
+    for folder in folders:
+        try:
+            if not folder.is_dir(follow_symlinks=False):
+                continue
+            entries = list(os.scandir(folder.path))
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if not name.endswith(".jsonl") or not UUID_RE.fullmatch(name[:-6]):
+                continue
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            found["projects/%s/%s" % (folder.name, name)] = (Path(entry.path), folder.name, name[:-6], st)
+    return found
+
+
+class _Stale(Exception):
+    """An index file of another schema or full-text layout: it is replaced."""
+
+
+class Index:
+    """The SQLite index of every session: one `files` row per transcript (or history-only session) with the
+    MetaBuilder state and the byte where reading stopped, and one `messages` row per searchable entry.
+
+    One writer at a time (`BEGIN IMMEDIATE`); readers never wait (WAL). A corrupt file or one of another schema
+    is deleted and rebuilt (`reset`). The folder is private (0700) and so are the files (0600)."""
+
+    def __init__(self, path: Path, fts: Optional[bool] = None):
+        self.path = Path(path)
+        self.conn = None
+        self.fts = False
+        self.reset = False
+        folder = self.path.parent
+        if not folder.exists():
+            folder.mkdir(parents=True, mode=0o700)
+            os.chmod(folder, 0o700)
+        try:
+            self._open(fts)
+        except sqlite3.OperationalError:
+            raise  # locked, read-only, I/O: not a reason to throw the index away
+        except (_Stale, sqlite3.DatabaseError):
+            self._discard()
+            self._open(fts)
+            self.reset = True
+        self._private()
+
+    # -- opening
+
+    def _open(self, fts) -> None:
+        try:
+            os.close(os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError:
+            pass
+        conn = sqlite3.connect(str(self.path), timeout=BUSY_TIMEOUT, isolation_level=None)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            want = has_fts5(conn) if fts is None else bool(fts)
+            if not self._tables(conn):
+                self._create(conn, want)
+            tables = self._tables(conn)
+            row = conn.execute("SELECT v FROM info WHERE k = 'schema'").fetchone() if "info" in tables else None
+            if (row is None or row[0] != str(SCHEMA) or not {"files", "messages"} <= tables
+                    or ("messages_fts" in tables) != want):
+                raise _Stale()
+        except BaseException:
+            conn.close()
+            raise
+        self.conn, self.fts = conn, want
+
+    @staticmethod
+    def _tables(conn) -> set:
+        return {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+
+    def _create(self, conn, fts: bool) -> None:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if not self._tables(conn):  # another process may have created it meanwhile
+                for sql in TABLES_SQL + (FTS_SQL if fts else ()):
+                    conn.execute(sql)
+                conn.execute("INSERT INTO info(k, v) VALUES ('schema', ?)", (str(SCHEMA),))
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+    def _discard(self) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.unlink(str(self.path) + suffix)
+            except FileNotFoundError:
+                pass
+
+    def _private(self) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(str(self.path) + suffix, 0o600)
+            except FileNotFoundError:
+                pass
+
+    def close(self) -> None:
+        if self.conn is not None:
+            self.conn.close()
+            self.conn = None
+
+    # -- reading
+
+    def sessions(self) -> list:
+        """The meta of every session, the most recent first."""
+        rows = self.conn.execute("SELECT meta FROM files ORDER BY last_ts IS NULL, last_ts DESC, key")
+        return [json.loads(meta) for (meta,) in rows]
+
+    def session(self, key: str) -> Optional[dict]:
+        row = self.conn.execute("SELECT meta FROM files WHERE key = ?", (key,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    # -- updating
+
+    def update(self, cdir: Path, progress=None) -> dict:
+        """Bring the index up to date with `cdir`: new transcripts are read whole, grown ones from where reading
+        stopped, rewritten ones again from the start, and vanished ones are dropped; then the prompt history.
+        One transaction: when another writer holds the index, nothing changes and `busy` is True."""
+        cdir = Path(cdir)
+        counts = {"added": 0, "appended": 0, "rebuilt": 0, "removed": 0, "history": 0, "busy": False}
+        try:
+            self.conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if "locked" in str(exc) or "busy" in str(exc):
+                counts["busy"] = True
+                return counts
+            raise
+        try:
+            found = scan_transcripts(cdir)
+            known = {row[0]: row for row in self.conn.execute(
+                "SELECT key, inode, size, mtime_ns, offset, state FROM files WHERE key LIKE 'projects/%'")}
+            for done, key in enumerate(sorted(found), 1):
+                kind = self._transcript(key, found[key], known.get(key))
+                if kind:
+                    counts[kind] += 1
+                if progress:
+                    progress(done, len(found))
+            for key in sorted(set(known) - set(found)):
+                self._drop(key)
+                counts["removed"] += 1
+            # a removed transcript may leave its session known only from the history, whose lines were skipped
+            counts["history"] = self._history(cdir / HISTORY, whole=counts["removed"] > 0)
+            self.conn.execute("COMMIT")
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+        self._private()
+        return counts
+
+    def _drop(self, key: str) -> None:
+        self.conn.execute("DELETE FROM messages WHERE key = ?", (key,))
+        self.conn.execute("DELETE FROM files WHERE key = ?", (key,))
+
+    def _transcript(self, key: str, found: tuple, row) -> Optional[str]:
+        """Index one transcript; the kind of change ("added", "appended", "rebuilt"), or None when nothing was
+        read (unchanged, or unreadable: then its row stays as it was)."""
+        path, folder, sid, st = found
+        builder, start, kind = None, 0, "added"
+        if row is not None:
+            _, inode, size, mtime_ns, offset, state = row
+            if _unchanged(st, inode, size, mtime_ns):
+                return None
+            kind = "rebuilt"
+            if _grown(path, st, inode, size, offset):
+                if st.st_size == offset:  # touched: no new bytes
+                    self.conn.execute("UPDATE files SET size = ?, mtime_ns = ? WHERE key = ?",
+                                      (st.st_size, st.st_mtime_ns, key))
+                    return None
+                try:
+                    builder, start, kind = MetaBuilder.from_state(json.loads(state)), offset, "appended"
+                except (ValueError, TypeError, KeyError):
+                    builder = None
+        if builder is None:
+            builder = MetaBuilder(key, sid, folder)
+        self.conn.execute("SAVEPOINT sf_file")
+        try:
+            if kind == "rebuilt":
+                self.conn.execute("DELETE FROM messages WHERE key = ?", (key,))
+            offset = self._read(key, path, builder, start)
+            meta = builder.meta()
+            self.conn.execute(
+                "INSERT OR REPLACE INTO files(key, sid, inode, size, mtime_ns, offset, state, meta, last_ts)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (key, sid, st.st_ino, max(st.st_size, offset), st.st_mtime_ns, offset,
+                 json.dumps(builder.state()), json.dumps(meta), meta["last_ts"]))
+        except OSError:
+            self.conn.execute("ROLLBACK TO sf_file")
+            self.conn.execute("RELEASE sf_file")
+            return None
+        self.conn.execute("RELEASE sf_file")
+        return None if kind == "appended" and offset == start else kind  # only a partial line grew
+
+    def _read(self, key: str, path: Path, builder: MetaBuilder, start: int) -> int:
+        """Feed the complete lines from `start` to the builder and store their entries; the byte after the last
+        one (never past a line still being written)."""
+        offset, rows = start, []
+        for line_offset, next_offset, record in iter_records(path, start):
+            builder.feed(record)
+            ts = parse_ts(record.get("timestamp"))
+            rows.extend((key, ts, role, line_offset, text) for role, text in index_entries(record))
+            offset = next_offset
+            if len(rows) >= 500:
+                self._insert(rows)
+        self._insert(rows)
+        return offset
+
+    def _insert(self, rows: list) -> None:
+        self.conn.executemany("INSERT INTO messages(key, ts, role, offset, text) VALUES (?, ?, ?, ?, ?)", rows)
+        rows.clear()
+
+    # -- the prompt history
+
+    def _history(self, path: Path, whole: bool) -> int:
+        """Index the sessions that `history.jsonl` knows and no transcript does (`history:<id>`), from where the
+        last run stopped (the whole file when it shrank or was replaced, or when `whole`). Slash commands are
+        noise and skipped. Returns how many history-only sessions were written."""
+        transcripts = {sid for (sid,) in self.conn.execute("SELECT sid FROM files WHERE key LIKE 'projects/%'")}
+        for (key, sid) in list(self.conn.execute("SELECT key, sid FROM files WHERE key LIKE 'history:%'")):
+            if sid in transcripts:
+                self._drop(key)
+        try:
+            st = os.stat(path)
+            if not stat.S_ISREG(st.st_mode):
+                raise FileNotFoundError(path)
+        except FileNotFoundError:
+            self._drop_history()
+            return 0
+        except OSError:
+            return 0
+        row = self.conn.execute("SELECT v FROM info WHERE k = ?", (HISTORY,)).fetchone()
+        try:
+            known = json.loads(row[0]) if row else None
+            inode, size, mtime_ns, offset = known["inode"], known["size"], known["mtime_ns"], known["offset"]
+        except (ValueError, TypeError, KeyError):
+            inode = size = mtime_ns = offset = None
+        if not whole and _unchanged(st, inode, size, mtime_ns):
+            return 0
+        start = offset if not whole and _grown(path, st, inode, size, offset) else 0
+        groups, offset = {}, start
+        try:
+            for line_offset, next_offset, record in iter_records(path, start):
+                offset = next_offset
+                sid, display = record.get("sessionId"), record.get("display")
+                if not (isinstance(sid, str) and UUID_RE.fullmatch(sid)) or sid in transcripts:
+                    continue
+                if not _text(display) or not display.strip() or _SLASH_RE.match(display.strip()):
+                    continue
+                groups.setdefault(sid, []).append((line_offset, record, display.strip()))
+        except OSError:
+            return 0  # unreadable now: what the index has stays
+        if start == 0:
+            self._drop_history()
+        for sid, entries in groups.items():
+            self._history_session(sid, entries)
+        self.conn.execute("INSERT OR REPLACE INTO info(k, v) VALUES (?, ?)", (HISTORY, json.dumps(
+            {"inode": st.st_ino, "size": max(st.st_size, offset), "mtime_ns": st.st_mtime_ns, "offset": offset})))
+        return len(groups)
+
+    def _drop_history(self) -> None:
+        self.conn.execute("DELETE FROM messages WHERE key LIKE 'history:%'")
+        self.conn.execute("DELETE FROM files WHERE key LIKE 'history:%'")
+        self.conn.execute("DELETE FROM info WHERE k = ?", (HISTORY,))
+
+    def _history_session(self, sid: str, entries: list) -> None:
+        key = HISTORY_KEY + sid
+        row = self.conn.execute("SELECT state FROM files WHERE key = ?", (key,)).fetchone()
+        agg = json.loads(row[0]) if row else {"id": sid, "cwds": [], "first_ts": None, "last_ts": None,
+                                              "prompts": 0, "first_prompt": None, "last_prompt": None}
+        rows = []
+        for line_offset, record, display in entries:
+            ts = parse_ts(record.get("timestamp"))
+            if ts is not None:
+                agg["first_ts"] = ts if agg["first_ts"] is None else min(agg["first_ts"], ts)
+                agg["last_ts"] = ts if agg["last_ts"] is None else max(agg["last_ts"], ts)
+            if _text(record.get("project")):
+                _add(agg["cwds"], record["project"])
+            agg["prompts"] += 1
+            agg["last_prompt"] = clean_text(display, 1000)
+            agg["first_prompt"] = agg["first_prompt"] or agg["last_prompt"]
+            rows.append((key, ts, "user", line_offset, display))
+        self._insert(rows)
+        meta = history_meta(agg)
+        self.conn.execute(
+            "INSERT OR REPLACE INTO files(key, sid, inode, size, mtime_ns, offset, state, meta, last_ts)"
+            " VALUES (?, ?, NULL, NULL, NULL, NULL, ?, ?, ?)", (key, sid, json.dumps(agg), json.dumps(meta), meta["last_ts"]))
+
+
+def history_meta(agg: dict) -> dict:
+    """The meta of a session known only from the prompt history, with the same keys as a transcript's (built
+    by a MetaBuilder) so that no reader has to tell them apart by missing keys."""
+    builder = MetaBuilder(HISTORY_KEY + agg["id"], agg["id"], None)
+    builder.s.update(cwds=list(agg["cwds"]), first_ts=agg["first_ts"], last_ts=agg["last_ts"], prompts=agg["prompts"],
+                     messages=agg["prompts"], first_prompt=agg["first_prompt"], last_prompt=agg["last_prompt"])
+    meta = builder.meta()
+    meta.update(home=agg["cwds"][0] if agg["cwds"] else None, history_only=True)
+    return meta
 
 
 # ---------------------------------------------------------------- command line
