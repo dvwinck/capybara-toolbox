@@ -132,6 +132,27 @@
       "description": "Saves your iTerm2 windows, tabs and panes with the Claude session running in each one, and reopens them later with every session resumed in its own pane; after a crash or a restart, it reopens the Claude sessions whose pane is gone. macOS and iTerm2; Python standard library only.",
       "homepage": "https://github.com/dvwinck/capybara-toolbox",
       "repository": "https://github.com/dvwinck/capybara-toolbox"
+    },
+    {
+      "name": "session-finder",
+      "source": "./plugins/session-finder",
+      "author": {
+        "name": "Diogo Winck",
+        "email": "diogo.winck@gmail.com"
+      },
+      "license": "MIT",
+      "keywords": [
+        "sessions",
+        "search",
+        "terminal",
+        "tui",
+        "resume"
+      ],
+      "category": "productivity",
+      "version": "0.1.0",
+      "description": "A two-panel terminal browser in the spirit of Midnight Commander that finds any Claude Code session by words from its conversation and an approximate date, shows its metadata, lets you read it and resumes it with `claude --resume`.",
+      "homepage": "https://github.com/dvwinck/capybara-toolbox",
+      "repository": "https://github.com/dvwinck/capybara-toolbox"
     }
   ]
 }
