@@ -41,6 +41,7 @@ The same script has commands that print instead (with the launcher installed, `s
 S=plugins/session-finder/skills/session-finder/scripts/session_finder.py
 python3 -I $S search cpi status @nov            # date, repository and title per session, then the snippet
 python3 -I $S search cpi --json --limit 5       # the same as JSON (what the skill reads)
+python3 -I $S search '"status history"'         # a phrase: the shell must leave the double quotes in
 python3 -I $S search migrate --order relevance  # best match first instead of newest first
 python3 -I $S show 95cdaf47                     # every field of one session (a UUID or a prefix of 8 or more)
 python3 -I $S index                             # bring the index up to date now (--rebuild: from nothing)
@@ -61,13 +62,12 @@ Every command takes `--lang en|pt-BR` and `--claude-dir DIR` (default: `CLAUDE_C
     …integracoes que sao devolvidas…       │ Period       2026-11-26 14:02 -> 2026-11-26 16:40 (2h 38m)
                                            │ Prompts      23
                                                                        2 sessions  by time
- Enter/F3 view  F5 resume  y copy  / search  F2 order  Tab panel  F10 quit  a all
 ```
 
 - **Left, the list:** every session, newest first, under a header for each day. A row is the time, the repository (the last part of its directory), the title and its markers; when searching, a second row shows the best snippet with the match highlighted. With words in the query, a session sits on the day and time of the message that matched, so a session resumed later is still found under the month of the conversation.
 - **Markers:** `●` open now, `sdk` started by the SDK, `↪` continued in another session, `✝` its directory is gone, `⌫` known only from the prompt history.
 - **Right, the detail:** every field the local files hold: title and where it came from (your `/rename`, the agent name, the generated title or the first prompt), id, whether it is open now (pid, kind, directory, since when), directory and other directories visited, branch, first and last activity with the duration, prompts, replies, subagents, Claude Code version, entrypoint, permission mode, cost and lines changed, files edited, pull requests, published artifacts, the session it continued in, tools used, first and last prompt.
-- **The status line:** indexing progress, notices, the number of sessions and the order.
+- **The status line:** indexing progress, notices, the number of sessions and the order; the line under it lists the main keys.
 - Below 80x24 only one panel is drawn, at full width, and `Tab` switches between them. Colours use the terminal's basic eight and `NO_COLOR` turns them off.
 
 ### Keys
@@ -135,9 +135,9 @@ A date that cannot be read is reported (`not a date: @31/02`) and ignored. `F2` 
 | Command | 0 | 1 | 2 |
 | --- | --- | --- | --- |
 | the browser (130 after `Ctrl-C`) | quit, or resumed | the resume could not start (the command and the reason are printed) | no terminal, or a usage error |
-| `search` | sessions found | nothing found | a usage error |
+| `search` | sessions found | nothing found | a usage error, or the index or a folder cannot be read or written |
 | `show` | found | no session with that id | ambiguous (the keys are listed), or a usage error |
-| `index` | done | another session-finder is updating the index | an error |
+| `index` | done | another session-finder is updating the index | a usage error, or the index or a folder cannot be read or written |
 | `status` | the launcher and the copy are installed and current (a launcher folder missing from `PATH` only prints advice) | the launcher or the copy is missing, is not session-finder's, has no readable version, or the copy is older than the plugin | an error |
 | `install`, `uninstall`, `purge` | done | | an error, or a foreign file at the launcher's path |
 

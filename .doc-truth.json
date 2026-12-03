@@ -64,9 +64,7 @@
     "inject-timestamp.sh",
     "reply-header.py",
     "settings.json",
-    "index.sqlite",
-    "session-finder",
-    "Enter/F3"
+    "index.sqlite"
   ],
   "allow": []
 }

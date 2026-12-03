@@ -44,6 +44,16 @@ class RepositoryStateTest(unittest.TestCase):
         self.assertIn('python3 -I "${CLAUDE_SKILL_DIR}/scripts/session_finder.py"', text)
         self.assertIn("Base directory for this skill", text)
 
+    def test_the_skill_searches_only_with_json_and_quotes_every_word(self):
+        # owner decision 2026-12-03: only `search --json` (its 200-character snippet) may bring transcript text here
+        text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("- Run only `search --json`", text)
+        self.assertIn("Never run `show`, `search` without `--json`, or the browser", text)
+        self.assertNotRegex(text, r"session_finder\.py\" show\b")
+        # the shell must hand each word to the script unchanged: single quotes, a phrase as '"..."', dashes after --
+        self.assertIn("""'"a phrase"'""", text)
+        self.assertIn("after `--`", text)
+
     def test_the_script_has_no_machine_specific_path(self):
         text = SCRIPT.read_text(encoding="utf-8")
         self.assertNotRegex(text, r"/Users/[a-z]|/home/[a-z]|/opt/homebrew")

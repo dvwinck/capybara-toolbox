@@ -41,6 +41,7 @@ O mesmo script tem comandos que imprimem em vez disso (com o lançador instalado
 S=plugins/session-finder/skills/session-finder/scripts/session_finder.py
 python3 -I $S search cpi status @nov            # data, repositório e título de cada sessão, depois o trecho
 python3 -I $S search cpi --json --limit 5       # o mesmo em JSON (o que a skill lê)
+python3 -I $S search '"status history"'         # uma frase: o shell precisa deixar as aspas duplas
 python3 -I $S search migrate --order relevance  # a melhor ocorrência primeiro em vez da mais recente
 python3 -I $S show 95cdaf47                     # todos os campos de uma sessão (um UUID ou um prefixo de 8 ou mais)
 python3 -I $S index                             # atualiza o índice agora (--rebuild: do zero)
@@ -61,13 +62,12 @@ Todo comando aceita `--lang en|pt-BR` e `--claude-dir PASTA` (padrão: `CLAUDE_C
     …integracoes que sao devolvidas…       │ Periodo      2026-11-26 14:02 -> 2026-11-26 16:40 (2h 38m)
                                            │ Prompts      23
                                                                        2 sessoes  por data
- Enter/F3 ver  F5 retomar  y copiar  / buscar  F2 ordem  Tab painel  F10 sair  a todas
 ```
 
 - **À esquerda, a lista:** todas as sessões, da mais recente para a mais antiga, sob um cabeçalho para cada dia. Uma linha traz a hora, o repositório (a última parte do diretório), o título e as marcas; durante uma busca, uma segunda linha mostra o melhor trecho com a ocorrência destacada. Com palavras na busca, a sessão fica no dia e na hora da mensagem que casou, então uma sessão retomada depois continua sendo achada pelo mês da conversa.
 - **Marcas:** `●` aberta agora, `sdk` iniciada pelo SDK, `↪` continuada em outra sessão, `✝` o diretório dela não existe mais, `⌫` conhecida só pelo histórico de prompts.
 - **À direita, o detalhe:** todo campo que os arquivos locais guardam: o título e de onde ele veio (seu `/rename`, o nome do agente, o título gerado ou o primeiro prompt), o id, se está aberta agora (pid, tipo, diretório, desde quando), o diretório e os outros diretórios visitados, a branch, a primeira e a última atividade com a duração, prompts, respostas, subagentes, a versão do Claude Code, a origem, o modo de permissão, o custo e as linhas alteradas, os arquivos editados, os pull requests, os artefatos publicados, a sessão em que ela continuou, as ferramentas usadas, o primeiro e o último prompt.
-- **A linha de status:** o progresso da indexação, avisos, o número de sessões e a ordem.
+- **A linha de status:** o progresso da indexação, avisos, o número de sessões e a ordem; a linha abaixo dela lista as teclas principais.
 - Abaixo de 80x24 só um painel é desenhado, na largura toda, e o `Tab` alterna entre eles. As cores usam as oito básicas do terminal e `NO_COLOR` as desliga.
 
 ### Teclas
@@ -135,9 +135,9 @@ Uma data que não dá para ler é avisada (`data invalida: @31/02`) e ignorada. 
 | Comando | 0 | 1 | 2 |
 | --- | --- | --- | --- |
 | o navegador (130 depois de `Ctrl-C`) | saiu, ou retomou | a sessão não pôde ser retomada (o comando e o motivo são impressos) | sem terminal, ou erro de uso |
-| `search` | achou sessões | não achou nada | erro de uso |
+| `search` | achou sessões | não achou nada | erro de uso, ou o índice ou uma pasta não pode ser lido ou escrito |
 | `show` | achou | nenhuma sessão com esse id | ambíguo (as chaves são listadas), ou erro de uso |
-| `index` | pronto | outro session-finder está atualizando o índice | um erro |
+| `index` | pronto | outro session-finder está atualizando o índice | erro de uso, ou o índice ou uma pasta não pode ser lido ou escrito |
 | `status` | o lançador e a cópia estão instalados e em dia (uma pasta do lançador fora do `PATH` só gera um conselho) | o lançador ou a cópia não existe, não é do session-finder, não tem versão legível, ou a cópia é mais velha que o plugin | um erro |
 | `install`, `uninstall`, `purge` | pronto | | um erro, ou um arquivo alheio no caminho do lançador |
 
