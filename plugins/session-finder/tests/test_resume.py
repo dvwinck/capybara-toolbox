@@ -63,6 +63,14 @@ class PlanTest(ResumeCase):
         self.assertEqual((plan.status, plan.argv, plan.cwd, plan.command),
                          ("no_claude", ["claude", "--resume", SID_1], None, ""))
 
+    def test_a_relative_claude_is_refused(self):
+        for found in ("claude", "./claude", "bin/claude", ""):
+            with self.subTest(found=found):
+                plan = self.plan(which=lambda name: found)
+                self.assertEqual((plan.status, plan.exe, plan.cwd, plan.command), ("no_claude", None, None, ""))
+                with self.assertRaises(ValueError):
+                    self.sf.exec_resume(plan, chdir=lambda p: self.fail("moved"), execv=lambda f, a: self.fail("ran"))
+
     def test_which_is_asked_for_claude(self):
         asked = []
         self.plan(which=lambda name: asked.append(name) or "/bin/claude")

@@ -2011,6 +2011,8 @@ def plan_resume(meta: dict, running: dict, fork: bool = False, here: Optional[st
         raise ValueError("not a session id")
     argv = ["claude", "--resume", sid] + (["--fork-session"] if fork else [])
     exe = (which or shutil.which)("claude")
+    if not isinstance(exe, str) or not os.path.isabs(exe):  # a relative hit (`.` or an empty PATH entry) would
+        exe = None  # be resolved again after the chdir, against the project
     if exe is None:
         return ResumePlan("no_claude", argv, None, "", None)
     cwd = resumable_home(meta, isdir)
@@ -2161,7 +2163,7 @@ def hit_json(hit: Hit, running: dict) -> dict:
     if hit.snippet_role != "tool" and hit.snippet:
         snippet = one(unmarked(hit.snippet), JSON_SNIPPET) or None
     try:  # the command is text for another shell, so a missing `claude` here does not withhold it
-        plan = plan_resume(meta, running, which=lambda name: name)
+        plan = plan_resume(meta, running, which=lambda name: "/usr/bin/" + name)
     except ValueError:  # an id that is not a UUID
         plan = None
     resume = plan.command if plan is not None and plan.status in ("ok", "running") else None
