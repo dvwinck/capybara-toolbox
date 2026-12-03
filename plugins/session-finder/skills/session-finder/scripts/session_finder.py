@@ -20,10 +20,13 @@ Exit codes: 0 ok, 2 usage error.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterator, Optional
 
 # ---------------------------------------------------------------- constants and messages
 
@@ -92,6 +95,94 @@ def claude_dir(arg=None):
 def tool_dir(cdir):
     """The only folder this tool writes to."""
     return cdir / "session-finder"
+
+
+# ---------------------------------------------------------------- reading records
+
+_ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?\s*(Z|[+-]\d{2}:?\d{2})?$")
+_UNSAFE_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]")
+
+
+def parse_ts(value) -> Optional[float]:
+    """Epoch seconds from an ISO-8601 string (Z or an offset; no offset means UTC) or from epoch milliseconds
+    (an int or a string of digits). None for anything else."""
+    try:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return float(value) / 1000.0
+        if not isinstance(value, str):
+            return None
+        text = value.strip()
+        if text.isdigit():
+            return int(text) / 1000.0
+        m = _ISO_RE.match(text)
+        if not m:
+            return None
+        day, clock, frac, zone = m.groups()
+        zone = "+00:00" if zone in (None, "Z") else (zone if ":" in zone else zone[:3] + ":" + zone[3:])
+        # fromisoformat of Python 3.9 to 3.10 accepts neither Z nor a fraction that is not 3 or 6 digits
+        stamp = "%sT%s.%s%s" % (day, clock, ((frac or "") + "000000")[:6], zone)
+        return datetime.fromisoformat(stamp).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def iter_records(path: Path, start: int = 0) -> Iterator[tuple]:
+    """(line_offset, next_offset, record) for each complete line of a transcript from byte `start` on. A line
+    that is not JSON or not an object is skipped; a last line without its newline is not yielded (Claude Code may
+    still be writing it), so the last next_offset stops before it and the next run reads it whole."""
+    with open(path, "rb") as fh:
+        fh.seek(start)
+        offset = start
+        while True:
+            line = fh.readline()
+            if not line.endswith(b"\n"):
+                return
+            nxt = offset + len(line)
+            try:
+                record = json.loads(line.decode("utf-8", errors="replace"))
+            except (ValueError, RecursionError):
+                record = None
+            if isinstance(record, dict):
+                yield offset, nxt, record
+            offset = nxt
+
+
+def content_blocks(record: dict) -> list:
+    """The content blocks of a record's message; a string content is one text block, non-dict items are dropped."""
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if isinstance(content, list):
+        return [b for b in content if isinstance(b, dict)]
+    return []
+
+
+def prompt_text(record: dict) -> Optional[str]:
+    """The text of a real prompt: a user record that is not meta and not from a sidechain, whose text blocks
+    (never tool results or images) give a non-empty text that does not start with `<` (a command or hook echo)."""
+    if record.get("type") != "user" or record.get("isMeta") or record.get("isSidechain"):
+        return None
+    parts = [b["text"] for b in content_blocks(record) if b.get("type") == "text" and isinstance(b.get("text"), str)]
+    text = "\n".join(parts).strip()
+    return text if text and not text.startswith("<") else None
+
+
+def safe(text: str) -> str:
+    """Transcript text as data: control characters (but not newline or tab) and the bidirectional overrides
+    become U+FFFD, so that nothing in a transcript can move the cursor or reorder what is shown."""
+    return _UNSAFE_RE.sub("\ufffd", text)
+
+
+def clean_text(text: str, limit: int) -> str:
+    """One display line: safe(), every run of whitespace as one space, at most `limit` characters, ending in an
+    ellipsis when it was cut."""
+    one = " ".join(safe(text).split())
+    if len(one) <= limit:
+        return one
+    return one[:max(limit - 1, 0)] + "\u2026" if limit > 0 else ""
 
 
 # ---------------------------------------------------------------- command line

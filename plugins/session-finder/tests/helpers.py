@@ -5,7 +5,9 @@ sys.dont_write_bytecode = True  # never leave __pycache__ inside the plugin (it 
 import contextlib
 import importlib.util
 import io
+import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +18,11 @@ os.environ.pop("CAPYBARA_LANG", None)  # the defaults the suite pins must not de
 ROOT = Path(__file__).resolve().parent.parent  # the plugin directory (plugins/session-finder)
 SKILL = ROOT / "skills" / "session-finder"
 SCRIPT = SKILL / "scripts" / "session_finder.py"
+
+SID_1 = "11111111-1111-4111-8111-111111111111"
+SID_2 = "22222222-2222-4222-8222-222222222222"
+SID_3 = "33333333-3333-4333-8333-333333333333"
+TS0 = "2026-11-26T17:02:00.000Z"
 
 
 def load_module(path, name):
@@ -51,3 +58,51 @@ class SFCase(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = self.sf.main(list(argv))
         return rc, out.getvalue(), err.getvalue()
+
+
+# ---------------------------------------------------------------- transcript fixtures (what Claude Code writes)
+
+
+def folder_for(cwd):
+    """The project folder name Claude Code derives from a working directory."""
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+def rec(type, **fields):
+    """One transcript record with the fields every record carries."""
+    base = {"type": type, "uuid": "u-" + os.urandom(4).hex(), "timestamp": TS0, "sessionId": SID_1,
+            "cwd": "/w/app", "gitBranch": "main", "version": "2.1.334"}
+    base.update(fields)
+    return base
+
+
+def user(text, ts=TS0, cwd="/w/app", branch="main", **extra):
+    """A user record; `extra` merges top-level fields such as isMeta=True or isSidechain=True."""
+    return rec("user", timestamp=ts, cwd=cwd, gitBranch=branch,
+               message={"role": "user", "content": text}, **extra)
+
+
+def assistant(blocks_or_text, ts=TS0, model="claude-opus-5-5"):
+    """An assistant record; a string becomes one text block, a list is used as the blocks."""
+    blocks = [{"type": "text", "text": blocks_or_text}] if isinstance(blocks_or_text, str) else list(blocks_or_text)
+    return rec("assistant", timestamp=ts, message={"role": "assistant", "model": model, "content": blocks})
+
+
+def tool_use(name, input, id):
+    """A tool_use block, to put in the list given to assistant()."""
+    return {"type": "tool_use", "id": id, "name": name, "input": input}
+
+
+def tool_result(id, text, ts=TS0):
+    """The user record that carries a tool's answer."""
+    return rec("user", timestamp=ts,
+               message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": text}]})
+
+
+def write_session(cdir, folder, sid, records, raw_tail=b""):
+    """Write projects/<folder>/<sid>.jsonl: one JSON per line, then raw_tail bytes (e.g. a half-written line)."""
+    path = Path(cdir) / "projects" / folder / (sid + ".jsonl")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = b"".join(json.dumps(r).encode("utf-8") + b"\n" for r in records)
+    path.write_bytes(data + raw_tail)
+    return path
