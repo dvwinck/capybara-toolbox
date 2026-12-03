@@ -28,7 +28,9 @@ import re
 import sqlite3
 import stat
 import sys
-from datetime import datetime, timezone
+import unicodedata
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterator, Optional
 
@@ -53,6 +55,7 @@ MSG = {
         "bad_flag": "--lang takes en or pt-BR",
         "bad_option": "{option} needs a value",
         "bad_command": "unknown command or arguments: {command} (see --help)",
+        "bad_date": "not a date: {token}",
     },
     "pt-BR": {
         "usage": "uso: session-finder [--lang en|pt-BR] [--claude-dir DIR] [--help]",
@@ -60,6 +63,7 @@ MSG = {
         "bad_flag": "--lang aceita en ou pt-BR",
         "bad_option": "{option} precisa de um valor",
         "bad_command": "comando ou argumentos desconhecidos: {command} (veja --help)",
+        "bad_date": "data invalida: {token}",
     },
 }
 
@@ -807,6 +811,164 @@ def history_meta(agg: dict) -> dict:
     meta = builder.meta()
     meta.update(home=agg["cwds"][0] if agg["cwds"] else None, history_only=True)
     return meta
+
+
+# ---------------------------------------------------------------- query
+
+MONTHS = {}  # month name (lower case, no accents, English and Portuguese) -> 1..12
+for _month, _names in enumerate((
+        "jan january janeiro", "feb february fev fevereiro", "mar march marco", "apr april abr abril", "may mai maio",
+        "jun june junho", "jul july julho", "aug ago august agosto", "sep sept set september setembro",
+        "oct out october outubro", "nov november novembro", "dec dez december dezembro"), 1):
+    for _name in _names.split():
+        MONTHS[_name] = _month
+FLAGS = {("is", "running"): "running", ("is", "sdk"): "sdk", ("has", "pr"): "pr"}
+FILTERS = ("repo", "branch")
+SPAN_UNITS = {"d": 1, "w": 7, "m": 30}  # `@<n>d`, `@<n>w`, `@<n>m` (a month here is 30 days, not a calendar month)
+DIGITS = r"[0-9]"
+ERROR_TOKEN_LIMIT = 40
+
+
+@dataclass
+class Query:
+    """What one search line says. `since` is inclusive and `until` exclusive, both in the zone of `now`;
+    `errors` holds messages already formatted in the language of the run, ready to show."""
+    words: list = field(default_factory=list)
+    phrases: list = field(default_factory=list)
+    since: Optional[datetime] = None
+    until: Optional[datetime] = None
+    filters: dict = field(default_factory=dict)
+    flags: set = field(default_factory=set)
+    errors: list = field(default_factory=list)
+
+
+def tokenize(text: str) -> list:
+    """[(token, quoted)]: split on whitespace; a double quote groups (and only a double quote does); an
+    unbalanced quote closes at the end. `quoted` is true when the token began with a quote (a phrase);
+    `repo:"my app"` is one token that is not quoted."""
+    tokens, buf, quoted, inside, started = [], [], False, False, False
+    for ch in text:
+        if ch == '"':
+            if not started:
+                quoted, started = True, True
+            inside = not inside
+        elif ch.isspace() and not inside:
+            if started:
+                tokens.append(("".join(buf), quoted))
+            buf, quoted, started = [], False, False
+        else:
+            buf.append(ch)
+            started = True
+    if started:
+        tokens.append(("".join(buf), quoted))
+    return tokens
+
+
+def parse_query(text: str, now: datetime) -> Query:
+    """Split a search line into words, "phrases", `repo:`/`branch:` filters, `is:`/`has:` flags and one `@` date.
+    Never raises: anything it cannot use is a plain word, ignored, or (a bad `@date`) added to `errors`.
+    An empty `repo:` or `branch:` is ignored; any other `key:value` is a plain word; the last `@` date wins."""
+    q = Query()
+    for token, quoted in tokenize(text):
+        if quoted:
+            if token.strip():
+                q.phrases.append(token.strip())
+        elif token.startswith("@"):
+            span = date_range(token, now)
+            if span is None:
+                q.errors.append(say("bad_date", token=safe(token[:ERROR_TOKEN_LIMIT])))
+            else:
+                q.since, q.until = span
+        elif ":" in token:
+            key, _, value = token.partition(":")
+            key = key.lower()
+            if key in FILTERS:
+                if value.strip():
+                    q.filters[key] = value.strip()
+            elif (key, value.lower()) in FLAGS:
+                q.flags.add(FLAGS[(key, value.lower())])
+            else:
+                q.words.append(token)
+        else:
+            q.words.append(token)
+    return q
+
+
+def _unaccent(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+
+
+def _midnight(year: int, month: int, day: int, zone) -> datetime:
+    return datetime(year, month, day, tzinfo=zone)
+
+
+def _day_after(start: datetime) -> datetime:
+    return (start.replace(tzinfo=None) + timedelta(days=1)).replace(tzinfo=start.tzinfo)
+
+
+def _month_span(year: int, month: int, zone):
+    nxt = (year + 1, 1) if month == 12 else (year, month + 1)
+    return _midnight(year, month, 1, zone), _midnight(nxt[0], nxt[1], 1, zone)
+
+
+def _part_range(part: str, now: datetime):
+    """One day or month form (no `@`, no range, no `<n>d`) as (start, end exclusive), or None. Without a year,
+    the most recent occurrence that starts no later than `now`."""
+    zone, part = now.tzinfo, part.strip().lower()
+    if part in ("today", "hoje", "yesterday", "ontem"):
+        start = _midnight(now.year, now.month, now.day, zone)
+        if part in ("yesterday", "ontem"):
+            start = (start.replace(tzinfo=None) - timedelta(days=1)).replace(tzinfo=zone)
+        return start, _day_after(start)
+    name = _unaccent(part)
+    if name in MONTHS:
+        month = MONTHS[name]
+        return _month_span(now.year if month <= now.month else now.year - 1, month, zone)
+    found = re.fullmatch(r"(%s{4})-(%s{1,2})" % (DIGITS, DIGITS), part, re.ASCII)
+    if found:
+        return _month_span(int(found.group(1)), int(found.group(2)), zone)
+    found = re.fullmatch(r"(%s{4})-(%s{1,2})-(%s{1,2})" % (DIGITS, DIGITS, DIGITS), part, re.ASCII)
+    if found:
+        start = _midnight(int(found.group(1)), int(found.group(2)), int(found.group(3)), zone)
+        return start, _day_after(start)
+    found = re.fullmatch(r"(%s{1,2})/(%s{1,2})(?:/(%s{4}))?" % (DIGITS, DIGITS, DIGITS), part, re.ASCII)
+    if found:
+        day, month = int(found.group(1)), int(found.group(2))
+        if found.group(3):
+            start = _midnight(int(found.group(3)), month, day, zone)
+            return start, _day_after(start)
+        for year in range(now.year, now.year - 9, -1):  # back far enough to find the previous 29 Feb
+            try:
+                start = _midnight(year, month, day, zone)
+            except ValueError:
+                continue
+            if start <= now:
+                return start, _day_after(start)
+    return None
+
+
+def date_range(token: str, now: datetime):
+    """The (start inclusive, end exclusive) a date token means, in the zone of `now`, or None when it is not a
+    date. Day-month order is dd/mm. `@<n>d|w|m` is a window ending at `now`; `A..B` is from the start of A to
+    the end of B (written backwards, it is swapped). Never raises."""
+    try:
+        text = token[1:] if token.startswith("@") else token
+        text = text.strip().lower()
+        found = re.fullmatch(r"(%s{1,6})([dwm])" % DIGITS, text, re.ASCII)
+        if found:
+            days = int(found.group(1)) * SPAN_UNITS[found.group(2)]
+            return (now - timedelta(days=days), now) if days > 0 else None
+        if ".." in text:
+            left, _, right = text.partition("..")
+            first, last = _part_range(left, now), _part_range(right, now)
+            if first is None or last is None:
+                return None
+            if last[1] <= first[0]:
+                first, last = last, first
+            return first[0], last[1]
+        return _part_range(text, now)
+    except (ValueError, OverflowError):
+        return None
 
 
 # ---------------------------------------------------------------- command line
