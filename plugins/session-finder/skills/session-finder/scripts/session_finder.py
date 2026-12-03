@@ -27,6 +27,7 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -1251,6 +1252,86 @@ def search(index: "Index", query: Query, order: str = "time", limit: int = 500, 
             if mid is not None:
                 hit.snippet = _like_snippet(index, groups, mid)
     return [hit for hit, _, _ in found]
+
+
+# ---------------------------------------------------------------- running
+
+MAX_SESSION_FILE = 65536  # bytes; a sessions/<pid>.json entry is a few hundred
+
+
+@dataclass
+class RunInfo:
+    pid: int
+    cwd: str
+    started: Optional[float]
+    kind: str
+
+
+def ps_lstart(pid: int) -> Optional[str]:
+    """When `ps` says process `pid` started (`lstart`, in the C locale and UTC), or None for any failure."""
+    try:
+        done = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], env=dict(os.environ, LC_ALL="C", TZ="UTC"),
+                              timeout=2, capture_output=True, text=True)
+    except Exception:
+        return None
+    return done.stdout if done.returncode == 0 and done.stdout.strip() else None
+
+
+def pid_alive(pid: int) -> bool:
+    """Whether a process with this pid exists (signal 0; a process of another user counts as alive)."""
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, OverflowError, ValueError):
+        return False
+    return True
+
+
+def _session_entries(folder: Path) -> Iterator[dict]:
+    """The usable `sessions/*.json` entries: regular files only (never `*.key`, a socket or a link), each field
+    checked for its type, because the folder is not ours."""
+    try:
+        with os.scandir(folder) as scan:
+            names = sorted(e.name for e in scan if e.name.endswith(".json") and e.is_file(follow_symlinks=False))
+    except OSError:
+        return
+    for name in names:
+        try:
+            with open(folder / name, "rb") as handle:
+                raw = handle.read(MAX_SESSION_FILE + 1)
+            data = json.loads(raw.decode("utf-8")) if len(raw) <= MAX_SESSION_FILE else None
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        pid, sid, cwd, proc = data.get("pid"), data.get("sessionId"), data.get("cwd"), data.get("procStart")
+        kind, domain = data.get("kind", ""), data.get("pidDomain")
+        if (not isinstance(pid, int) or isinstance(pid, bool) or pid < 1 or not isinstance(sid, str)
+                or not UUID_RE.fullmatch(sid) or not isinstance(cwd, str) or not isinstance(proc, str)
+                or not isinstance(kind, str) or not (domain is None or isinstance(domain, str))):
+            continue
+        yield {"pid": pid, "id": sid, "cwd": cwd, "proc": proc, "kind": kind, "domain": domain,
+               "started": parse_ts(data.get("startedAt"))}
+
+
+def running_sessions(cdir: Path, ps=ps_lstart, alive=pid_alive) -> dict:
+    """session id -> RunInfo for every session open now, or None when that cannot be told here (`ps` fails, or the
+    pid belongs to another pid domain, e.g. a container). An entry counts when its pid is alive and the process
+    start time `ps` reports equals the entry's `procStart` (a reused pid starts at another time); a dead or
+    reused pid is left out. Reads only `<claude dir>/sessions/*.json`."""
+    here = "darwin" if sys.platform == "darwin" else sys.platform
+    found: dict = {}
+    for entry in _session_entries(Path(cdir) / "sessions"):
+        if entry["domain"] is not None and entry["domain"] != here:
+            found[entry["id"]] = None
+        elif alive(entry["pid"]):
+            began = ps(entry["pid"])
+            if began is None:
+                found[entry["id"]] = None
+            elif " ".join(began.split()) == " ".join(entry["proc"].split()):
+                found[entry["id"]] = RunInfo(entry["pid"], entry["cwd"], entry["started"], entry["kind"])
+    return found
 
 
 # ---------------------------------------------------------------- command line
