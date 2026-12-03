@@ -25,6 +25,7 @@ import json
 import math
 import os
 import re
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -51,20 +52,112 @@ UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{
 
 MSG = {
     "en": {
-        "usage": "usage: session-finder [--lang en|pt-BR] [--claude-dir DIR] [--help]",
+        "usage": "usage: session-finder [--lang en|pt-BR] [--claude-dir DIR] COMMAND\n"
+                 "  search WORDS... [--json] [--limit N] [--order time|relevance] [--all]\n"
+                 "  show ID [--json]\n"
+                 "  index [--rebuild]\n"
+                 "  purge",
         "error": "error: {e}",
         "bad_flag": "--lang takes en or pt-BR",
         "bad_option": "{option} needs a value",
         "bad_command": "unknown command or arguments: {command} (see --help)",
         "bad_date": "not a date: {token}",
+        "index_rebuilt": "the index was damaged or from another version and has been rebuilt",
+        "bad_limit": "--limit takes a positive integer",
+        "bad_order": "--order takes time or relevance",
+        "no_match": "no sessions found",
+        "untitled": "(untitled)",
+        "bad_id": "a session id is 8 to 36 hexadecimal digits and dashes: {id}",
+        "show_missing": "no session starts with {id}",
+        "show_ambiguous": "{id} matches {count} sessions:",
+        "index_done": "index: {added} added, {appended} appended, {rebuilt} rebuilt, {removed} removed, {history} from the history",
+        "index_progress": "indexing: {done} of {total} files",
+        "index_busy": "another session-finder is updating the index; try again in a moment",
+        "purged": "removed {count} index files",
+        "yes": "yes",
+        "f_key": "Key",
+        "f_id": "Id",
+        "f_folder": "Folder",
+        "f_inner_ids": "Inner ids",
+        "f_title": "Title",
+        "f_title_source": "Title from",
+        "f_home": "Directory",
+        "f_cwds": "Directories",
+        "f_branch": "Branch",
+        "f_branches": "Branches",
+        "f_first_ts": "Started",
+        "f_last_ts": "Last activity",
+        "f_prompts": "Prompts",
+        "f_replies": "Replies",
+        "f_subagents": "Subagents",
+        "f_version": "Version",
+        "f_entrypoint": "Entrypoint",
+        "f_permission_mode": "Permissions",
+        "f_cost": "Cost",
+        "f_files": "Files",
+        "f_prs": "PRs",
+        "f_artifacts": "Artifacts",
+        "f_continued_in": "Continued in",
+        "f_tools": "Tools",
+        "f_first_prompt": "First prompt",
+        "f_last_prompt": "Last prompt",
+        "f_stub": "Stub",
+        "f_history_only": "History only",
+        "f_running": "Running",
     },
     "pt-BR": {
-        "usage": "uso: session-finder [--lang en|pt-BR] [--claude-dir DIR] [--help]",
+        "usage": "uso: session-finder [--lang en|pt-BR] [--claude-dir DIR] COMANDO\n"
+                 "  search PALAVRAS... [--json] [--limit N] [--order time|relevance] [--all]\n"
+                 "  show ID [--json]\n"
+                 "  index [--rebuild]\n"
+                 "  purge",
         "error": "erro: {e}",
         "bad_flag": "--lang aceita en ou pt-BR",
         "bad_option": "{option} precisa de um valor",
         "bad_command": "comando ou argumentos desconhecidos: {command} (veja --help)",
         "bad_date": "data invalida: {token}",
+        "index_rebuilt": "o indice estava danificado ou era de outra versao e foi refeito",
+        "bad_limit": "--limit aceita um inteiro positivo",
+        "bad_order": "--order aceita time ou relevance",
+        "no_match": "nenhuma sessao encontrada",
+        "untitled": "(sem titulo)",
+        "bad_id": "um id de sessao tem de 8 a 36 digitos hexadecimais e tracos: {id}",
+        "show_missing": "nenhuma sessao comeca com {id}",
+        "show_ambiguous": "{id} corresponde a {count} sessoes:",
+        "index_done": "indice: {added} novas, {appended} acrescidas, {rebuilt} refeitas, {removed} removidas, {history} do historico",
+        "index_progress": "indexando: {done} de {total} arquivos",
+        "index_busy": "outro session-finder esta atualizando o indice; tente de novo em instantes",
+        "purged": "{count} arquivos do indice removidos",
+        "yes": "sim",
+        "f_key": "Chave",
+        "f_id": "Id",
+        "f_folder": "Pasta",
+        "f_inner_ids": "Ids internos",
+        "f_title": "Titulo",
+        "f_title_source": "Titulo de",
+        "f_home": "Diretorio",
+        "f_cwds": "Diretorios",
+        "f_branch": "Branch",
+        "f_branches": "Branches",
+        "f_first_ts": "Inicio",
+        "f_last_ts": "Ultima atividade",
+        "f_prompts": "Prompts",
+        "f_replies": "Respostas",
+        "f_subagents": "Subagentes",
+        "f_version": "Versao",
+        "f_entrypoint": "Origem",
+        "f_permission_mode": "Permissoes",
+        "f_cost": "Custo",
+        "f_files": "Arquivos",
+        "f_prs": "PRs",
+        "f_artifacts": "Artefatos",
+        "f_continued_in": "Continuada em",
+        "f_tools": "Ferramentas",
+        "f_first_prompt": "Primeiro prompt",
+        "f_last_prompt": "Ultimo prompt",
+        "f_stub": "Vazia",
+        "f_history_only": "So historico",
+        "f_running": "Ativa",
     },
 }
 
@@ -1174,7 +1267,8 @@ def _like_snippet(index: "Index", groups: list, mid: int) -> str:
 
 def _visible(meta: dict, query: Query, show_hidden: bool, running: Optional[dict]) -> bool:
     run = running or {}
-    if not show_hidden and (meta.get("stub") or getattr(run.get(meta.get("id")), "kind", None) == "bg"):
+    sid = str(meta.get("id")).lower()  # running_sessions keys are lower case
+    if not show_hidden and (meta.get("stub") or getattr(run.get(sid), "kind", None) == "bg"):
         return False
     repo = query.filters.get("repo")
     if repo and not any(repo.lower() in place.lower() for place in (meta.get("home"), meta.get("folder")) if place):
@@ -1182,7 +1276,7 @@ def _visible(meta: dict, query: Query, show_hidden: bool, running: Optional[dict
     branch = query.filters.get("branch")
     if branch and not any(branch in b for b in meta.get("branches") or ()):
         return False
-    if "running" in query.flags and meta.get("id") not in run:
+    if "running" in query.flags and sid not in run:
         return False
     if "sdk" in query.flags and not (meta.get("entrypoint") or "").startswith("sdk-"):
         return False
@@ -1322,19 +1416,303 @@ def running_sessions(cdir: Path, ps=ps_lstart, alive=pid_alive) -> dict:
     reused pid is left out. Reads only `<claude dir>/sessions/*.json`."""
     here = "darwin" if sys.platform == "darwin" else sys.platform
     found: dict = {}
+
+    def note(sid, info):
+        sid = sid.lower()
+        if info is not None or sid not in found:  # a known process wins over an unknown one for the same session
+            found[sid] = info
+
     for entry in _session_entries(Path(cdir) / "sessions"):
         if entry["domain"] is not None and entry["domain"] != here:
-            found[entry["id"]] = None
+            note(entry["id"], None)
         elif alive(entry["pid"]):
             began = ps(entry["pid"])
             if began is None:
-                found[entry["id"]] = None
+                note(entry["id"], None)
             elif " ".join(began.split()) == " ".join(entry["proc"].split()):
-                found[entry["id"]] = RunInfo(entry["pid"], entry["cwd"], entry["started"], entry["kind"])
+                note(entry["id"], RunInfo(entry["pid"], entry["cwd"], entry["started"], entry["kind"]))
     return found
 
 
+# ---------------------------------------------------------------- resume
+
+MAX_COMMAND = 300  # characters; a longer resume command is not offered
+
+
+def resume_command(cwd: str, argv: list) -> str:
+    """The shell line that resumes a session: `cd` into its directory, then run `argv`, every part quoted."""
+    return "cd -- " + shlex.quote(cwd) + " && " + " ".join(map(shlex.quote, argv))
+
+
 # ---------------------------------------------------------------- command line
+
+
+DEFAULT_LIMIT = 20  # sessions `search` returns unless --limit says otherwise
+PROGRESS_EVERY = 50  # `index` reports on stderr after this many files
+JSON_TEXT = 300  # characters of any string in the JSON output
+JSON_SNIPPET = 200  # characters of the snippet in the JSON output
+JSON_ITEMS = 50  # items of a list in the JSON output of `show`
+SHOW_FIELDS = ("title", "title_source", "id", "key", "folder", "inner_ids", "home", "cwds", "branch", "branches",
+               "first_ts", "last_ts", "prompts", "replies", "subagents", "version", "entrypoint", "permission_mode",
+               "cost", "files", "prs", "artifacts", "continued_in", "tools", "first_prompt", "last_prompt", "stub",
+               "history_only")  # the meta fields `show` prints (each has an `f_<name>` label in MSG), in this order
+ID_RE = re.compile(r"[0-9a-fA-F-]{8,36}")
+
+
+def take_args(args, flags=(), values=()):
+    """(the flags present as a set, {value option: its value or None}, the other arguments). `--` ends the
+    options: what follows it is data (a word that starts with dashes). Any other `--option` is a usage error."""
+    head, tail = list(args), []
+    if "--" in head:
+        cut = head.index("--")
+        head, tail = head[:cut], head[cut + 1:]
+    given, found = set(), {}
+    for name in values:
+        found[name], head = take_option(head, name)
+    rest = []
+    for arg in head:
+        if arg in flags:
+            given.add(arg)
+        elif arg.startswith("--"):
+            raise UsageError(say("bad_command", command=safe(arg[:ERROR_TOKEN_LIMIT])))
+        else:
+            rest.append(arg)
+    return given, found, rest + tail
+
+
+def utc_stamp(ts) -> Optional[str]:
+    """`2026-11-26T17:05:00Z` for an epoch time, or None when it has none or is out of range."""
+    try:
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def local_stamp(ts, with_seconds=False) -> str:
+    try:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S" if with_seconds else "%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "-"
+
+
+def purge_index(cdir: Path) -> int:
+    """Delete the index and its WAL files; how many existed. Nothing else in the folder is touched."""
+    removed = 0
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.unlink(str(index_path(cdir)) + suffix)
+            removed += 1
+        except FileNotFoundError:
+            pass
+    return removed
+
+
+def open_index(cdir: Path, progress=None):
+    """(the index, what the update did): the index opened and brought up to date. A rebuilt index is said so on
+    stderr, never on stdout (a --json run must stay parseable)."""
+    idx = Index(index_path(cdir))
+    try:
+        if idx.reset:
+            print(say("index_rebuilt"), file=sys.stderr)
+        return idx, idx.update(cdir, progress)
+    except BaseException:
+        idx.close()
+        raise
+
+
+def label(name: str) -> str:
+    """The label of a meta field in the language of this run."""
+    return MSG[CLI_LANG]["f_" + name]
+
+
+def running_state(running: dict, sid) -> Optional[bool]:
+    """True when the session is open now, None when that cannot be told here, False when it is not."""
+    key = str(sid).lower()
+    if key not in running:
+        return False
+    return None if running[key] is None else True
+
+
+def resumable_home(meta: dict) -> Optional[str]:
+    """The directory to resume the session from, or None: a transcript session (not history-only) with a UUID
+    id and an absolute, existing home directory without control or bidirectional characters."""
+    home, sid = meta.get("home"), meta.get("id")
+    if meta.get("history_only") or not isinstance(sid, str) or not UUID_RE.fullmatch(sid):
+        return None
+    if not isinstance(home, str) or not home or not os.path.isabs(home):
+        return None
+    if safe(home) != home or "\n" in home or "\t" in home or not os.path.isdir(os.path.realpath(home)):
+        return None
+    return home
+
+
+def envelope(items: list) -> dict:
+    """The JSON a model may be handed: marked as untrusted data, with the version it was checked against."""
+    return {"schema": 1, "untrusted": True, "tested_claude": TESTED_CLAUDE, "sessions": items}
+
+
+def unmarked(text: str) -> str:
+    return text.replace(HL_ON, "").replace(HL_OFF, "")
+
+
+def hit_json(hit: Hit, running: dict) -> dict:
+    """One search result for `--json`. Owner decision: what is here is what reaches a model, so a message that
+    matched in a tool call (a command, a path) never does: its snippet is null."""
+    meta = hit.meta
+
+    def one(value, limit=JSON_TEXT):
+        return clean_text(value, limit) if isinstance(value, str) else None
+
+    snippet = None
+    if hit.snippet_role != "tool" and hit.snippet:
+        snippet = one(unmarked(hit.snippet), JSON_SNIPPET) or None
+    home = resumable_home(meta)
+    resume = resume_command(home, ["claude", "--resume", meta["id"]]) if home else None
+    return {"id": one(meta.get("id")), "key": one(meta.get("key")), "title": one(meta.get("title")),
+            "home": one(meta.get("home")), "branch": one(meta.get("branch")),
+            "last_activity": utc_stamp(meta.get("last_ts")), "running": running_state(running, meta.get("id")),
+            "snippet": snippet, "resume": resume if resume and len(resume) <= MAX_COMMAND else None}
+
+
+def json_safe(value):
+    """Any meta value for `--json`: strings as one capped line, lists capped, keys and numbers kept."""
+    if isinstance(value, str):
+        return clean_text(value, JSON_TEXT)
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value[:JSON_ITEMS]]
+    if isinstance(value, dict):
+        return {clean_text(str(k), JSON_TEXT): json_safe(v) for k, v in value.items()}
+    return value
+
+
+def hit_line(hit: Hit) -> str:
+    meta = hit.meta
+    moment = hit.match_ts if hit.match_ts is not None else meta.get("last_ts")
+    home = meta.get("home") or meta.get("folder") or ""
+    repo = os.path.basename(home.rstrip("/")) or home or "-"
+    title = meta.get("title") or say("untitled")
+    return "%s  %-20s  %s" % (local_stamp(moment), clean_text(repo, 20), clean_text(title, 80))
+
+
+def cmd_search(args, cdir) -> int:
+    """`search WORDS... [--json] [--limit N] [--order time|relevance] [--all]`: exit 0 with results, 1 without."""
+    flags, values, words = take_args(args, ("--json", "--all"), ("--limit", "--order"))
+    limit = DEFAULT_LIMIT
+    if values["--limit"] is not None:
+        text = values["--limit"]
+        if not (text.isascii() and text.isdigit() and int(text) > 0):
+            raise UsageError(say("bad_limit"))
+        limit = int(text)
+    order = values["--order"] or "time"
+    if order not in ("time", "relevance"):
+        raise UsageError(say("bad_order"))
+    idx, _ = open_index(cdir)
+    try:
+        query = parse_query(" ".join(words), datetime.now().astimezone())
+        for message in query.errors:
+            print(message, file=sys.stderr)
+        running = running_sessions(cdir)
+        hits = search(idx, query, order=order, limit=limit, show_hidden="--all" in flags, running=running)
+    finally:
+        idx.close()
+    if "--json" in flags:
+        print(json.dumps(envelope([hit_json(h, running) for h in hits]), ensure_ascii=False))
+    else:
+        for hit in hits:
+            print(hit_line(hit))
+            if hit.snippet:
+                print("    " + clean_text(unmarked(hit.snippet), 160))
+        if not hits:
+            print(say("no_match"), file=sys.stderr)
+    return 0 if hits else 1
+
+
+def show_value(name: str, value) -> str:
+    """A meta value as one line for a person; every string in it is transcript data."""
+    if value is True:
+        return say("yes")
+    if name in ("first_ts", "last_ts"):
+        return local_stamp(value, with_seconds=True)
+    if name == "cost" and isinstance(value, dict):
+        return "$%.2f, +%s -%s" % (value.get("usd") or 0, value.get("lines_added", 0), value.get("lines_removed", 0))
+    if isinstance(value, (list, tuple)):
+        shown = [show_value(name, v) for v in value[:JSON_ITEMS]]
+        return ", ".join(shown + (["..."] if len(value) > JSON_ITEMS else []))
+    if isinstance(value, dict):
+        return " ".join(show_value(name, value[k]) for k in ("title", "url") if k in value)
+    return clean_text(str(value), 1000)
+
+
+def cmd_show(args, cdir) -> int:
+    """`show ID [--json]`: every non-empty field of one session. Exit 0, 1 when not found, 2 when ambiguous."""
+    flags, _, rest = take_args(args, ("--json",))
+    if len(rest) != 1:
+        raise UsageError(say("bad_command", command="show " + " ".join(safe(a[:ERROR_TOKEN_LIMIT]) for a in rest)))
+    needle = rest[0]
+    if not ID_RE.fullmatch(needle):
+        raise UsageError(say("bad_id", id=safe(needle[:ERROR_TOKEN_LIMIT])))
+    idx, _ = open_index(cdir)
+    try:
+        found = [m for m in idx.sessions() if str(m.get("id")).lower().startswith(needle.lower())]
+    finally:
+        idx.close()
+    if len(found) > 1:
+        print(say("show_ambiguous", id=needle, count=len(found)), file=sys.stderr)
+        for meta in found:
+            print("  %s  %s" % (clean_text(str(meta.get("key")), 120), clean_text(meta.get("title") or "", 60)),
+                  file=sys.stderr)
+        return 2
+    running = running_sessions(cdir)
+    if not found:
+        print(say("show_missing", id=needle), file=sys.stderr)
+        if "--json" in flags:
+            print(json.dumps(envelope([]), ensure_ascii=False))
+        return 1
+    meta = found[0]
+    state = running_state(running, meta.get("id"))
+    if "--json" in flags:
+        print(json.dumps(envelope([dict(json_safe(meta), running=state)]), ensure_ascii=False))
+        return 0
+    rows = [(name, meta.get(name)) for name in SHOW_FIELDS if meta.get(name) not in (None, "", [], {}, False, 0)]
+    if state is not False:
+        rows.append(("running", True if state else None))
+    labels = {name: label(name) for name, _ in rows}
+    width = max(len(label) for label in labels.values())
+    for name, value in rows:
+        print("%-*s  %s" % (width, labels[name], say("yes") if name == "running" and value is None else show_value(name, value)))
+    return 0
+
+
+def cmd_index(args, cdir) -> int:
+    """`index [--rebuild]`: bring the index up to date (from nothing with --rebuild); progress on stderr."""
+    flags, _, rest = take_args(args, ("--rebuild",))
+    if rest:
+        raise UsageError(say("bad_command", command="index " + " ".join(safe(a[:ERROR_TOKEN_LIMIT]) for a in rest)))
+    if "--rebuild" in flags:
+        purge_index(cdir)
+
+    def progress(done, total):
+        if done % PROGRESS_EVERY == 0:
+            print(say("index_progress", done=done, total=total), file=sys.stderr)
+
+    idx, counts = open_index(cdir, progress)
+    idx.close()
+    if counts["busy"]:
+        print(say("index_busy"), file=sys.stderr)
+        return 1
+    print(say("index_done", **{k: counts[k] for k in ("added", "appended", "rebuilt", "removed", "history")}))
+    return 0
+
+
+def cmd_purge(args, cdir) -> int:
+    """`purge`: delete the index and its WAL files (Claude Code's own data is never touched)."""
+    if args:
+        raise UsageError(say("bad_command", command="purge " + " ".join(safe(a[:ERROR_TOKEN_LIMIT]) for a in args)))
+    print(say("purged", count=purge_index(cdir)))
+    return 0
+
+
+COMMANDS = {"search": cmd_search, "show": cmd_show, "index": cmd_index, "purge": cmd_purge}
 
 
 def take_option(args, name):
@@ -1368,13 +1746,18 @@ def main(argv):
             raise UsageError(say("bad_flag"))
         CLI_LANG = pick_lang(flag)
         dir_flag, args = take_option(args, "--claude-dir")
-        cdir = claude_dir(dir_flag)  # the commands added by later tasks read the Claude data from here
+        cdir = claude_dir(dir_flag)
         if args in ([], ["-h"], ["--help"], ["help"]):
             print(say("usage"))
             return 0
+        if args[0] in COMMANDS:
+            return COMMANDS[args[0]](args[1:], cdir)
         raise UsageError(say("bad_command", command=" ".join(args)))
     except UsageError as exc:
         print(say("error", e=exc), file=sys.stderr)
+        return 2
+    except (sqlite3.Error, OSError) as exc:  # an index that is locked or a folder that cannot be written
+        print(say("error", e=safe(str(exc))), file=sys.stderr)
         return 2
     finally:
         CLI_LANG = before

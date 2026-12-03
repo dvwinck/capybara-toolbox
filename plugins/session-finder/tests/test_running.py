@@ -112,6 +112,19 @@ class RunningTests(RunningCase):
         (folder / "big.json").write_text(json.dumps({"pad": "x" * 2_000_000}))
         self.assertEqual(self.run_(), {})
 
+    def test_a_known_entry_wins_over_an_unknown_one_for_the_same_session(self):
+        other = "linux" if self.sf.sys.platform == "darwin" else "darwin"
+        self.entry(123, pidDomain=other)  # unknown (None)
+        self.entry(124)  # running
+        self.assertEqual(self.run_()[SID_1].pid, 124)
+        self.entry(125, name="zz-read-last", pidDomain=other)
+        self.assertIsNotNone(self.run_()[SID_1])  # whichever order the files are read in
+
+    def test_session_ids_are_lower_case_keys(self):
+        sid = "abcdef12-abcd-4bcd-8bcd-abcdef123456"
+        self.entry(123, sid=sid.upper())
+        self.assertEqual(list(self.run_()), [sid])
+
     def test_a_missing_started_at_is_none(self):
         self.entry(123, startedAt="garbage")
         self.assertIsNone(self.run_()[SID_1].started)
