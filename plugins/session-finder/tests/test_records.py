@@ -13,6 +13,14 @@ class RecordTests(SFCase):
         self.assertIsNone(sf.parse_ts("yesterday"))
         self.assertIsNone(sf.parse_ts(None))
 
+    def test_parse_ts_rejects_non_finite_and_absurd_values(self):
+        sf = self.sf
+        for bad in (float("nan"), float("inf"), float("-inf"), 1e300, -5, "-5", "9" * 30, 4e12 + 1):
+            self.assertIsNone(sf.parse_ts(bad), bad)
+        self.assertIsNone(sf.parse_ts("9999-12-31T23:59:59Z"))  # beyond 4e9 seconds (year 2096)
+        self.assertEqual(sf.parse_ts(0), 0.0)
+        self.assertEqual(sf.parse_ts(4e12), 4e9)
+
     def test_iter_records_yields_offsets_and_skips_garbage(self):
         good = [user("one"), user("two"), user("three")]
         path = write_session(self.cdir, folder_for("/w/app"), SID_1, good[:1])

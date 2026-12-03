@@ -20,7 +20,9 @@ Exit codes: 0 ok, 2 usage error.
 """
 from __future__ import annotations
 
+import copy
 import json
+import math
 import os
 import re
 import sys
@@ -105,7 +107,13 @@ _UNSAFE_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\
 
 def parse_ts(value) -> Optional[float]:
     """Epoch seconds from an ISO-8601 string (Z or an offset; no offset means UTC) or from epoch milliseconds
-    (an int or a string of digits). None for anything else."""
+    (an int, a float or a string of digits). None for anything else, and for a result that is not a number or is
+    outside 0 to 4e9 seconds (year 2096), so that a corrupt transcript can never break a date calculation."""
+    seconds = _parse_ts(value)
+    return seconds if seconds is not None and 0 <= seconds <= 4e9 else None
+
+
+def _parse_ts(value) -> Optional[float]:
     try:
         if isinstance(value, bool):
             return None
@@ -183,6 +191,188 @@ def clean_text(text: str, limit: int) -> str:
     if len(one) <= limit:
         return one
     return one[:max(limit - 1, 0)] + "\u2026" if limit > 0 else ""
+
+
+# ---------------------------------------------------------------- metadata
+
+MAX_FILES = 200  # files kept per session (first seen first)
+SUBAGENT_TOOLS = ("Agent", "Task")  # the tool_use names that start a subagent
+
+
+def encode_dir(cwd: str) -> str:
+    """The project folder name Claude Code derives from a working directory (every character that is not a
+    letter or a digit becomes a dash)."""
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+def _text(value) -> Optional[str]:
+    """A non-empty string, or None."""
+    return value if isinstance(value, str) and value else None
+
+
+def _number(value):
+    """A finite number (not a bool), else 0."""
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return value if ok else 0
+
+
+def _add(items: list, value, limit: Optional[int] = None) -> None:
+    """Append `value` to `items` unless it is there or the list is full (first-seen order)."""
+    if value not in items and (limit is None or len(items) < limit):
+        items.append(value)
+
+
+class MetaBuilder:
+    """The facts about one session, built record by record. `state()` is plain JSON (the index keeps it) and
+    `from_state()` continues from it, so a transcript that grew is read from the byte where it stopped.
+
+    Display text (titles, branches, files, tool names) goes through safe(); the working directories and the
+    artifact URLs are kept exactly as written because something acts on them (`cd`, opening a link), so every
+    reader of those two must treat them as untrusted."""
+
+    def __init__(self, key: str, sid: str, folder: str):
+        self.s = {
+            "key": key, "id": sid, "folder": folder, "inner_ids": [],
+            "custom": None, "agent": None, "ai": None, "first_prompt": None, "last_prompt": None,
+            "cwds": [], "branch": None, "branches": [], "first_ts": None, "last_ts": None,
+            "messages": 0, "prompts": 0, "replies": 0, "subagents": 0,
+            "version": None, "entrypoint": None, "permission_mode": None, "mode": None, "cost": None,
+            "files": [], "prs": [], "artifacts": [], "continued_in": None, "tools": [],
+        }
+
+    @classmethod
+    def from_state(cls, state: dict) -> "MetaBuilder":
+        builder = cls(state["key"], state["id"], state["folder"])
+        builder.s.update(copy.deepcopy(state))
+        return builder
+
+    def state(self) -> dict:
+        return copy.deepcopy(self.s)
+
+    # -- feeding
+
+    def feed(self, record: dict) -> None:
+        s = self.s
+        kind = record.get("type")
+        cwd, branch = _text(record.get("cwd")), _text(record.get("gitBranch"))
+        if cwd:
+            _add(s["cwds"], cwd)
+        if branch:
+            s["branch"] = safe(branch)
+            _add(s["branches"], s["branch"])
+        if kind in ("user", "assistant"):
+            self._message(record, kind)
+            return
+        if kind == "custom-title":
+            self._title("custom", record.get("customTitle"))
+        elif kind == "agent-name":
+            self._title("agent", record.get("agentName"))
+        elif kind == "ai-title":
+            self._title("ai", record.get("aiTitle"))
+        elif kind == "permission-mode":
+            s["permission_mode"] = _text(record.get("permissionMode")) or s["permission_mode"]
+        elif kind == "mode":
+            s["mode"] = _text(record.get("mode")) or s["mode"]
+        elif kind == "cost-state":
+            self._cost(record)
+        elif kind == "file-history-delta":
+            self._file(record.get("trackingPath"))
+        elif kind == "file-history-snapshot":
+            snapshot = record.get("snapshot")
+            backups = snapshot.get("trackedFileBackups") if isinstance(snapshot, dict) else None
+            for path in (backups if isinstance(backups, dict) else ()):
+                self._file(path)
+        elif kind == "pr-link":
+            repo, number = _text(record.get("prRepository")), record.get("prNumber")
+            if repo and (isinstance(number, int) and not isinstance(number, bool) or _text(number)):
+                _add(s["prs"], "%s#%s" % (safe(repo), safe(str(number))))
+        elif kind == "frame-link":
+            url = _text(record.get("frameUrl"))
+            if url:
+                _add(s["artifacts"], {"title": safe(_text(record.get("title")) or ""), "url": url})
+        elif kind == "continued-in":
+            s["continued_in"] = _text(record.get("continuedInSessionId")) or s["continued_in"]
+        elif kind == "tools-used":
+            tools = record.get("tools")
+            for name in (tools if isinstance(tools, list) else ()):
+                if _text(name):
+                    _add(s["tools"], safe(name))
+
+    def _title(self, source: str, value) -> None:
+        if _text(value):
+            self.s[source] = clean_text(value, 300)
+
+    def _file(self, path) -> None:
+        if _text(path):
+            _add(self.s["files"], safe(path), MAX_FILES)
+
+    def _cost(self, record: dict) -> None:
+        usage = record.get("modelUsage")
+        totals = ("totalCostUSD", "totalAPIDuration", "totalLinesAdded", "totalLinesRemoved")
+        if not isinstance(usage, dict) and not any(k in record for k in totals):
+            return  # nothing recognisable: keep the last real cost-state
+        models = {}
+        for name, used in (usage.items() if isinstance(usage, dict) else ()):
+            if isinstance(used, dict):
+                models[safe(str(name))] = {"input": _number(used.get("inputTokens")),
+                                           "output": _number(used.get("outputTokens"))}
+        self.s["cost"] = {"usd": _number(record.get("totalCostUSD")), "api_ms": _number(record.get("totalAPIDuration")),
+                          "lines_added": _number(record.get("totalLinesAdded")),
+                          "lines_removed": _number(record.get("totalLinesRemoved")), "models": models}
+
+    def _message(self, record: dict, kind: str) -> None:
+        s = self.s
+        s["messages"] += 1
+        ts = parse_ts(record.get("timestamp"))
+        if ts is not None:
+            s["first_ts"] = ts if s["first_ts"] is None else min(s["first_ts"], ts)
+            s["last_ts"] = ts if s["last_ts"] is None else max(s["last_ts"], ts)
+        for field in ("version", "entrypoint"):
+            if s[field] is None:
+                s[field] = _text(record.get(field))
+        inner = _text(record.get("sessionId"))
+        if inner and inner != s["id"]:
+            _add(s["inner_ids"], inner)
+        if kind == "user":
+            text = prompt_text(record)
+            if text is not None:
+                s["prompts"] += 1
+                s["last_prompt"] = clean_text(text, 1000)
+                if s["first_prompt"] is None:
+                    s["first_prompt"] = s["last_prompt"]
+            return
+        blocks = content_blocks(record)
+        if any(b.get("type") == "text" for b in blocks):
+            s["replies"] += 1
+        s["subagents"] += sum(1 for b in blocks if b.get("type") == "tool_use" and b.get("name") in SUBAGENT_TOOLS)
+
+    # -- reading
+
+    def meta(self) -> dict:
+        s = self.s
+        for source in ("custom", "agent", "ai"):
+            if s[source]:
+                title, title_source = s[source], source
+                break
+        else:
+            if s["first_prompt"]:
+                title, title_source = clean_text(s["first_prompt"], 60), "prompt"
+            else:
+                title, title_source = "", "none"
+        return {
+            "key": s["key"], "id": s["id"], "folder": s["folder"], "inner_ids": list(s["inner_ids"]),
+            "title": title, "title_source": title_source,
+            "home": next((c for c in s["cwds"] if encode_dir(c) == s["folder"]), None),
+            "cwds": list(s["cwds"]), "branch": s["branch"],
+            "branches": list(s["branches"]), "first_ts": s["first_ts"], "last_ts": s["last_ts"],
+            "prompts": s["prompts"], "replies": s["replies"], "subagents": s["subagents"],
+            "version": s["version"], "entrypoint": s["entrypoint"],
+            "permission_mode": s["permission_mode"] or s["mode"], "cost": copy.deepcopy(s["cost"]),
+            "files": list(s["files"]), "prs": list(s["prs"]), "artifacts": copy.deepcopy(s["artifacts"]),
+            "continued_in": s["continued_in"], "tools": list(s["tools"]),
+            "first_prompt": s["first_prompt"], "last_prompt": s["last_prompt"],
+            "stub": s["messages"] == 0, "history_only": False,
+        }
 
 
 # ---------------------------------------------------------------- command line
