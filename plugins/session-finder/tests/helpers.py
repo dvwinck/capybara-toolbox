@@ -69,6 +69,12 @@ class SFCase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("CAPYBARA_LANG", None)
+        for target in ("os.execv", "os.execvp", "os.chdir"):  # nothing under the suite replaces or moves the process
+            guard = mock.patch(target, side_effect=AssertionError("real exec/chdir under the suite"))
+            guard.start()
+            self.addCleanup(guard.stop)
+        # subprocess.run/Popen are not guarded: test_package runs tools/sync.py through it. A test that needs the
+        # real one (e.g. the launcher test) may stop its own patcher; one that needs os.chdir does likewise.
         self.sf = load_sf()
 
     def run_cli(self, *argv):

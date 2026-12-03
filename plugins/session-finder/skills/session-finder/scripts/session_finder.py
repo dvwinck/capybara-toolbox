@@ -1876,7 +1876,7 @@ def _session_text(hit: Hit, moment: Optional[datetime], running: dict, lang: str
         shown.append("continued")
     if meta.get("history_only"):
         shown.append("history")
-    elif not home or not isdir(home):
+    elif not usable_dir(home, isdir):
         shown.append("gone")
     parts = [moment.strftime("%H:%M") if moment else NO_TIME, clean_text(repo, 40),
              clean_text(title, 200) or _msg(lang, "untitled")]
@@ -1926,7 +1926,7 @@ def detail_rows(meta: dict, run, now: datetime, lang: str, isdir=os.path.isdir) 
                                                         cwd=one(run.cwd, 300), since=since))
     home = meta.get("home") if isinstance(meta.get("home"), str) and meta.get("home") else None
     if home:
-        gone = " (%s)" % _msg(lang, "d_gone") if not isdir(home) else ""
+        gone = " (%s)" % _msg(lang, "d_gone") if not usable_dir(home, isdir) else ""
         add("f_home", one(home, 300) + gone)
     add("d_other_cwds", one(", ".join(c for c in items("cwds") if c != home), 1000))
     add("f_branch", text_of("branch"))
@@ -1965,13 +1965,14 @@ CLIPBOARD = (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"])  # t
 @dataclass
 class ResumePlan:
     """What resuming a session would do. `status` is "ok", "running" (it is open now: `run` says where),
-    "home_gone" (no directory to resume from), "history_only" or "no_claude"; `argv` and `cwd` are only a plan
-    to run when the status is "ok" or "running", and `command` is the same thing as one shell line."""
+    "home_gone" (no directory to resume from), "history_only" or "no_claude"; `argv`, `cwd` and `exe` are only a
+    plan to run when the status is "ok" or "running", and `command` is the same thing as one shell line."""
     status: str
     argv: list
     cwd: Optional[str]
     command: str
     run: Optional[RunInfo]
+    exe: Optional[str] = None  # the `claude` found on PATH when the plan was made; what exec_resume runs
 
 
 def resume_command(cwd: str, argv: list) -> str:
@@ -1996,19 +1997,21 @@ def resumable_home(meta: dict, isdir=os.path.isdir) -> Optional[str]:
     return home if usable_dir(home, isdir) else None
 
 
-def plan_resume(meta: dict, running: dict, fork: bool = False, here: Optional[str] = None, which=shutil.which,
+def plan_resume(meta: dict, running: dict, fork: bool = False, here: Optional[str] = None, which=None,
                 isdir=os.path.isdir) -> ResumePlan:
     """How to resume a session. Checked in this order: history only, then `claude` missing, then a home
     directory that is not usable (`home_gone`, unless `here` is a usable directory: then it is used), then
     open now (`running`, unless `fork`, which starts a new session from it). Raises ValueError for an id that
-    is not a UUID, because the id ends up in a command."""
+    is not a UUID, because the id ends up in a command. `which` (default shutil.which, looked up when called)
+    finds `claude` once, here, so that nothing searches PATH again from the session's directory."""
     sid = meta.get("id")
     if meta.get("history_only"):
         return ResumePlan("history_only", [], None, "", None)
     if not isinstance(sid, str) or not UUID_RE.fullmatch(sid):
         raise ValueError("not a session id")
     argv = ["claude", "--resume", sid] + (["--fork-session"] if fork else [])
-    if which("claude") is None:
+    exe = (which or shutil.which)("claude")
+    if exe is None:
         return ResumePlan("no_claude", argv, None, "", None)
     cwd = resumable_home(meta, isdir)
     if cwd is None:
@@ -2018,20 +2021,24 @@ def plan_resume(meta: dict, running: dict, fork: bool = False, here: Optional[st
     run = (running or {}).get(sid.lower())
     run = run if isinstance(run, RunInfo) else None
     status = "running" if run is not None and not fork else "ok"
-    return ResumePlan(status, argv, cwd, resume_command(cwd, argv), run)
+    return ResumePlan(status, argv, cwd, resume_command(cwd, argv), run, exe)
 
 
-def exec_resume(plan: ResumePlan, chdir=None, execvp=None) -> None:
-    """Replace this process by `claude`, from the plan's directory. Only a plan that is "ok" or "running" can
-    be run (ValueError otherwise); nothing is run when the directory cannot be entered. Does not return."""
-    if plan.status not in ("ok", "running") or not plan.cwd or not plan.argv:
+def exec_resume(plan: ResumePlan, chdir=None, execv=None) -> None:
+    """Replace this process by `claude`, from the plan's directory, running the path found when the plan was
+    made (`execv`, never a PATH search from inside the project, where a `./claude` could sit). Only a plan that
+    is "ok" or "running" with an `exe` can be run (ValueError otherwise); nothing is run when the directory
+    cannot be entered. Does not return. The defaults are looked up when called."""
+    if plan.status not in ("ok", "running") or not plan.cwd or not plan.argv or not plan.exe:
         raise ValueError("this plan cannot be run: " + plan.status)
     (chdir or os.chdir)(plan.cwd)
-    (execvp or os.execvp)(plan.argv[0], plan.argv)
+    (execv or os.execv)(plan.exe, plan.argv)
 
 
-def copy_text(text: str, which=shutil.which, run=subprocess.run) -> bool:
-    """Put `text` on the clipboard with the first tool of CLIPBOARD found; False when there is none or it fails."""
+def copy_text(text: str, which=None, run=None) -> bool:
+    """Put `text` on the clipboard with the first tool of CLIPBOARD found; False when there is none or it fails.
+    `which` and `run` default to shutil.which and subprocess.run, looked up when called."""
+    which, run = which or shutil.which, run or subprocess.run
     for argv in CLIPBOARD:
         if which(argv[0]) is not None:
             try:

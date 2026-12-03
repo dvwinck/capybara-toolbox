@@ -122,6 +122,13 @@ class ListRowsTest(SFCase):
         self.assertEqual(text.count(self.sf.HL_ON), text.count(self.sf.HL_OFF))
         self.assertLessEqual(len(text.replace(self.sf.HL_ON, "").replace(self.sf.HL_OFF, "")), self.sf.MAX_SNIPPET_ROW)
 
+    def test_a_home_the_tool_would_not_resume_never_shows_as_present(self):
+        for home in ("relative/dir", "/w/app\x1b", "/w/app\u202e", "/w/a\nb", None):
+            with self.subTest(home=home):
+                hit = self.sf.Hit(meta=self.meta(SID_1, "t", home, at(26, 10, 0), folder="f"))
+                rows = self.sf.list_rows([hit], {}, NOW, "en", isdir=lambda p: True)  # everything "exists"
+                self.assertTrue(rows[1][2].endswith("✝"), rows[1][2])
+
     def test_an_unknown_running_state_is_not_a_marker(self):
         self.assertEqual(self.rows(self.hits()[:1], running={SID_1: None})[1][2], "18:30  app  fix login  sdk")
 
@@ -190,6 +197,13 @@ class DetailRowsTest(SFCase):
         self.assertEqual(rows["Titulo"], "Fix login (nome dado por voce)")
         self.assertEqual(rows["Periodo"], "2026-11-26 17:02 -> 2026-11-26 18:07 (1h 05m)")
         self.assertNotIn("Ativa", rows)  # not running: no row
+
+    def test_gone_follows_the_rule_that_resume_uses(self):
+        for home in ("relative/dir", "/w/app\x1b", "/w/a\nb"):
+            with self.subTest(home=home):
+                value = dict(self.rows(dict(self.full(), home=home), isdir=lambda p: True))["Directory"]
+                self.assertTrue(value.endswith("(gone)"), value)
+        self.assertEqual(dict(self.rows(self.full()))["Directory"], "/w/app")
 
     def test_durations(self):
         def period(seconds):

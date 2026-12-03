@@ -126,6 +126,7 @@ class HitJsonTest(ResumeCase):
 
     def test_hit_json_does_not_depend_on_claude_being_installed(self):
         with mock.patch("shutil.which", return_value=None):
+            self.assertEqual(self.sf.plan_resume(self.meta, {}).status, "no_claude")  # the patch does take effect
             item = self.sf.hit_json(self.sf.Hit(meta=self.meta), {})
         self.assertIn("claude --resume " + SID_1, item["resume"])  # it is text for another shell, not run here
 
@@ -136,25 +137,32 @@ class HitJsonTest(ResumeCase):
 
 
 class ExecTest(ResumeCase):
-    def test_exec_resume_changes_directory_then_execs(self):
+    def test_the_plan_keeps_the_resolved_claude(self):
+        self.assertEqual(self.plan(which=lambda name: "/opt/bin/claude").exe, "/opt/bin/claude")
+        self.assertIsNone(self.plan(which=lambda name: None).exe)
+
+    def test_exec_resume_changes_directory_then_execs_the_resolved_path(self):
         calls = []
-        plan = self.plan()
+        plan = self.plan(which=lambda name: "/opt/bin/claude")
         self.sf.exec_resume(plan, chdir=lambda p: calls.append(("chdir", p)),
-                            execvp=lambda f, a: calls.append(("execvp", f, a)))
-        self.assertEqual(calls, [("chdir", str(self.home)), ("execvp", "claude", ["claude", "--resume", SID_1])])
+                            execv=lambda f, a: calls.append(("execv", f, a)))
+        self.assertEqual(calls, [("chdir", str(self.home)),
+                                 ("execv", "/opt/bin/claude", ["claude", "--resume", SID_1])])  # argv[0] stays claude
         calls.clear()
         info = self.sf.RunInfo(7, "/x", None, "cli")
         self.sf.exec_resume(self.plan({SID_1: info}, fork=True), chdir=lambda p: calls.append(p),
-                            execvp=lambda f, a: calls.append(a))
-        self.assertEqual(calls, [str(self.home), ["claude", "--resume", SID_1, "--fork-session"]])
+                            execv=lambda f, a: calls.append((f, a)))
+        self.assertEqual(calls, [str(self.home), ("/usr/bin/claude", ["claude", "--resume", SID_1, "--fork-session"])])
 
     def test_exec_resume_refuses_a_plan_that_cannot_run(self):
         calls = []
+        no_exe = self.plan()
+        no_exe.exe = None
         for plan in (self.plan(which=lambda n: None), self.plan(meta=dict(self.meta, history_only=True)),
-                     self.plan(meta=dict(self.meta, home=None))):
+                     self.plan(meta=dict(self.meta, home=None)), no_exe):
             with self.subTest(status=plan.status):
                 with self.assertRaises(ValueError):
-                    self.sf.exec_resume(plan, chdir=calls.append, execvp=lambda f, a: calls.append(a))
+                    self.sf.exec_resume(plan, chdir=calls.append, execv=lambda f, a: calls.append(a))
         self.assertEqual(calls, [])
 
     def test_a_directory_that_cannot_be_entered_execs_nothing(self):
@@ -163,21 +171,24 @@ class ExecTest(ResumeCase):
         def no_chdir(path):
             raise PermissionError(path)
         with self.assertRaises(PermissionError):
-            self.sf.exec_resume(self.plan(), chdir=no_chdir, execvp=lambda f, a: calls.append(a))
+            self.sf.exec_resume(self.plan(), chdir=no_chdir, execv=lambda f, a: calls.append(a))
         self.assertEqual(calls, [])
 
     def test_the_real_exec_is_never_reached_under_the_suite(self):
-        boom = mock.Mock(side_effect=AssertionError("the real execvp was reached"))
-        with mock.patch("os.execvp", boom), mock.patch("os.chdir") as chdir:
-            # every path of the plan is pure
-            for kwargs in ({}, {"fork": True}, {"which": lambda n: None}, {"here": str(self.cdir)}):
-                self.plan(**kwargs)
-            self.plan(meta=dict(self.meta, history_only=True))
-            # and the default exec goes through os.execvp, which is where a mock stands in
-            with self.assertRaises(AssertionError):
-                self.sf.exec_resume(self.plan())
-            chdir.assert_called_once_with(str(self.home))
-        boom.assert_called_once_with("claude", ["claude", "--resume", SID_1])
+        # the suite-wide guard (SFCase.setUp) makes the real calls raise
+        for call in (lambda: os.execv("/bin/true", ["true"]), lambda: os.execvp("true", ["true"]),
+                     lambda: os.chdir("/")):
+            with self.assertRaisesRegex(AssertionError, "real exec/chdir under the suite"):
+                call()
+        with self.assertRaisesRegex(AssertionError, "real exec/chdir under the suite"):
+            self.sf.exec_resume(self.plan())  # the defaults are looked up when called, so the guard catches them
+
+    def test_the_default_exec_goes_through_os_execv_after_os_chdir(self):
+        order = []
+        with mock.patch("os.chdir", side_effect=lambda p: order.append(("chdir", p))), \
+                mock.patch("os.execv", side_effect=lambda f, a: order.append(("execv", f, a))):
+            self.sf.exec_resume(self.plan())
+        self.assertEqual(order, [("chdir", str(self.home)), ("execv", "/usr/bin/claude", ["claude", "--resume", SID_1])])
 
 
 class CopyTest(SFCase):
@@ -213,3 +224,13 @@ class CopyTest(SFCase):
         def slow(argv, **kwargs):
             raise subprocess.TimeoutExpired(argv, 2)
         self.assertFalse(self.sf.copy_text("x", which=lambda n: "/bin/" + n, run=slow))
+
+    def test_the_defaults_are_looked_up_when_called(self):
+        with mock.patch("shutil.which", return_value=None) as which, \
+                mock.patch("subprocess.run", side_effect=AssertionError("must not run")):
+            self.assertFalse(self.sf.copy_text("x"))
+        self.assertEqual([c.args[0] for c in which.call_args_list], ["pbcopy", "wl-copy", "xclip"])
+        with mock.patch("shutil.which", return_value="/bin/pbcopy"), \
+                mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as run:
+            self.assertTrue(self.sf.copy_text("x"))
+        self.assertEqual(run.call_args.args[0], ["pbcopy"])
