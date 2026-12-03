@@ -12,7 +12,8 @@ from helpers import (SCRIPT, SFCase, SID_1, SID_2, SID_3, assistant, folder_for,
                      write_session)
 
 # Every function that prints; later tasks add their cmd_* functions here.
-PRINTING = ("main", "cmd_search", "cmd_show", "cmd_index", "cmd_purge", "run_ui")
+PRINTING = ("main", "cmd_search", "cmd_show", "cmd_index", "cmd_purge", "cmd_install", "cmd_uninstall",
+            "cmd_status", "run_ui")
 PT_WORDS = {"nao", "sessao", "sessoes", "janela", "janelas", "aba", "abas", "painel", "paineis", "registro", "uso",
             "erro", "nenhum", "nenhuma", "plano", "aberto", "fechado", "rodava", "salvo", "titulo", "diretorio", "tudo",
             "certo", "ainda", "esta", "sera", "retomada", "confira", "antes", "restaurar", "rode", "depois", "padrao",

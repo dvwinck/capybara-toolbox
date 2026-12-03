@@ -63,7 +63,10 @@ MSG = {
                  "  search WORDS... [--json] [--limit N] [--order time|relevance] [--all]\n"
                  "  show ID [--json]\n"
                  "  index [--rebuild]\n"
-                 "  purge",
+                 "  purge\n"
+                 "  install [--bin-dir DIR]   copy this script and write the `session-finder` launcher (default ~/.local/bin)\n"
+                 "  uninstall [--bin-dir DIR] [--purge]\n"
+                 "  status [--bin-dir DIR]",
         "error": "error: {e}",
         "bad_flag": "--lang takes en or pt-BR",
         "bad_option": "{option} needs a value",
@@ -83,6 +86,23 @@ MSG = {
         "index_progress": "indexing: {done} of {total} files",
         "index_busy": "another session-finder is updating the index; try again in a moment",
         "purged": "removed {count} index files",
+        "install_done": "installed: launcher {launcher}, copy {copy}",
+        "install_foreign": "{path} is not a session-finder launcher; nothing was changed (move it away or use --bin-dir)",
+        "install_path": "{dir} is not on your PATH. Add this line to your shell profile:\n  {line}",
+        "uninstall_removed": "removed {path}",
+        "uninstall_kept": "kept {path}: it is not a session-finder launcher",
+        "uninstall_none": "nothing to remove",
+        "st_launcher_ok": "launcher: {path} (on PATH)",
+        "st_launcher_nopath": "launcher: {path} (not on PATH)",
+        "st_launcher_none": "launcher: not installed ({path})",
+        "st_launcher_foreign": "launcher: {path} is not a session-finder launcher",
+        "st_copy_ok": "copy: {path} (version {version})",
+        "st_copy_stale": "copy: {path} (version {version}, this script is {current}): run install again",
+        "st_copy_none": "copy: not installed ({path})",
+        "st_copy_unknown": "copy: {path} has no readable version: run install again",
+        "st_index": "index: {count} sessions, {size}, FTS5 {fts}",
+        "st_index_none": "index: none yet",
+        "st_index_bad": "index: unreadable (it is rebuilt on the next run)",
         "yes": "yes",
         "f_key": "Key",
         "f_id": "Id",
@@ -194,7 +214,10 @@ MSG = {
                  "  search PALAVRAS... [--json] [--limit N] [--order time|relevance] [--all]\n"
                  "  show ID [--json]\n"
                  "  index [--rebuild]\n"
-                 "  purge",
+                 "  purge\n"
+                 "  install [--bin-dir PASTA]   copia este script e escreve o lancador `session-finder` (padrao ~/.local/bin)\n"
+                 "  uninstall [--bin-dir PASTA] [--purge]\n"
+                 "  status [--bin-dir PASTA]",
         "error": "erro: {e}",
         "bad_flag": "--lang aceita en ou pt-BR",
         "bad_option": "{option} precisa de um valor",
@@ -214,6 +237,23 @@ MSG = {
         "index_progress": "indexando: {done} de {total} arquivos",
         "index_busy": "outro session-finder esta atualizando o indice; tente de novo em instantes",
         "purged": "{count} arquivos do indice removidos",
+        "install_done": "instalado: lancador {launcher}, copia {copy}",
+        "install_foreign": "{path} nao e um lancador do session-finder; nada foi alterado (mova o arquivo ou use --bin-dir)",
+        "install_path": "{dir} nao esta no seu PATH. Acrescente esta linha ao perfil do seu shell:\n  {line}",
+        "uninstall_removed": "removido {path}",
+        "uninstall_kept": "mantido {path}: nao e um lancador do session-finder",
+        "uninstall_none": "nada a remover",
+        "st_launcher_ok": "lancador: {path} (no PATH)",
+        "st_launcher_nopath": "lancador: {path} (fora do PATH)",
+        "st_launcher_none": "lancador: nao instalado ({path})",
+        "st_launcher_foreign": "lancador: {path} nao e um lancador do session-finder",
+        "st_copy_ok": "copia: {path} (versao {version})",
+        "st_copy_stale": "copia: {path} (versao {version}, este script e {current}): rode install de novo",
+        "st_copy_none": "copia: nao instalada ({path})",
+        "st_copy_unknown": "copia: {path} nao tem versao legivel: rode install de novo",
+        "st_index": "indice: {count} sessoes, {size}, FTS5 {fts}",
+        "st_index_none": "indice: ainda nao existe",
+        "st_index_bad": "indice: ilegivel (e refeito na proxima execucao)",
         "yes": "sim",
         "f_key": "Chave",
         "f_id": "Id",
@@ -2155,6 +2195,219 @@ def copy_text(text: str, which=None, run=None) -> bool:
     return False
 
 
+# ---------------------------------------------------------------- install
+
+LAUNCHER_MARK = "# session-finder launcher"  # the second line of a launcher this tool wrote: what it may replace or remove
+LAUNCHER_NAME = "session-finder"
+COPY_NAME = "session_finder.py"
+VERSION_RE = re.compile(r'^VERSION = "([^"\n]*)"$', re.M)
+
+
+def launcher_text(copy: Path) -> str:
+    """The launcher: it runs the installed copy and changes nothing else (no `cd`: the browser's "resume here"
+    is the directory it was started from)."""
+    return ("#!/bin/sh\n" + LAUNCHER_MARK + " (written by `session_finder.py install`)\nexec python3 -I "
+            + shlex.quote(str(copy)) + ' "$@"\n')
+
+
+def default_bin_dir() -> Path:
+    return Path.home() / ".local" / "bin"
+
+
+def bin_dir_option(value) -> Path:
+    """The folder of the launcher: --bin-dir (made absolute) or ~/.local/bin."""
+    if value is None:
+        return default_bin_dir()
+    if not value:
+        raise UsageError(say("bad_option", option="--bin-dir"))
+    return Path(os.path.abspath(os.path.expanduser(value)))
+
+
+def launcher_state(path: Path) -> str:
+    """"none" (nothing there), "ours" (a regular file whose second line is LAUNCHER_MARK) or "foreign" (any
+    other file, a symlink and a directory included: they are never replaced or removed)."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return "none"
+    if not stat.S_ISREG(info.st_mode):
+        return "foreign"
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(1024)
+    except OSError:
+        return "foreign"
+    lines = head.decode("utf-8", "replace").split("\n")
+    return "ours" if len(lines) > 1 and lines[1].startswith(LAUNCHER_MARK) else "foreign"
+
+
+def on_path(folder: Path) -> bool:
+    """Whether `folder` is one of the PATH entries (an empty entry is the current directory, not `folder`)."""
+    want = os.path.realpath(folder)
+    return any(entry and os.path.realpath(os.path.expanduser(entry)) == want
+               for entry in os.environ.get("PATH", "").split(os.pathsep))
+
+
+def write_file(dest: Path, data: bytes, mode: int) -> None:
+    """Write `dest` through a private temporary file in its folder and `os.replace`, so a reader never sees half
+    of it and a symlink at `dest` is replaced, never followed."""
+    tmp = dest.with_name("%s.tmp%d" % (dest.name, os.getpid()))
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(str(tmp), mode)  # the umask must not decide it
+        os.replace(str(tmp), str(dest))
+    except BaseException:
+        try:
+            os.unlink(str(tmp))
+        except OSError:
+            pass
+        raise
+
+
+def copy_path(cdir: Path) -> Path:
+    return Path(os.path.abspath(tool_dir(cdir))) / COPY_NAME
+
+
+def install(cdir: Path, folder: Path) -> tuple:
+    """Copy the running script into the tool folder and write the launcher in `folder`; (launcher, copy).
+    A foreign file at the launcher's path is a UsageError and nothing is written."""
+    launcher, copy = folder / LAUNCHER_NAME, copy_path(cdir)
+    if launcher_state(launcher) == "foreign":
+        raise UsageError(say("install_foreign", path=safe(str(launcher))))
+    data = Path(__file__).resolve().read_bytes()
+    tool = copy.parent
+    tool.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(tool, 0o700)
+    folder.mkdir(parents=True, exist_ok=True)
+    write_file(copy, data, 0o644)
+    write_file(launcher, launcher_text(copy).encode("utf-8"), 0o755)
+    return launcher, copy
+
+
+def copy_version(copy: Path) -> Optional[str]:
+    """The VERSION a script file declares, read as text (the copy is never imported or run); None when it has none."""
+    try:
+        found = VERSION_RE.search(copy.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+    return found.group(1) if found else None
+
+
+def human_size(count: int) -> str:
+    size = float(count)
+    for unit in ("B", "KB", "MB"):
+        if size < 1024:
+            return "%d %s" % (size, unit) if unit == "B" else "%.1f %s" % (size, unit)
+        size /= 1024
+    return "%.1f GB" % size
+
+
+def index_summary(cdir: Path):
+    """None when there is no index, False when it cannot be read, else (sessions, bytes, has FTS5). The index is
+    opened read-only: looking at it never creates, repairs or rebuilds anything."""
+    path = index_path(cdir)
+    if not os.path.lexists(path):
+        return None
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=BUSY_TIMEOUT)
+        try:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+            row = conn.execute("SELECT v FROM info WHERE k = 'schema'").fetchone() if "info" in tables else None
+            if row is None or row[0] != str(SCHEMA) or "files" not in tables:
+                return False
+            count = conn.execute("SELECT count(*) FROM files").fetchone()[0]
+        finally:
+            conn.close()
+        return count, os.path.getsize(path), "messages_fts" in tables
+    except (sqlite3.Error, OSError):
+        return False
+
+
+def cmd_install(args, cdir) -> int:
+    """`install [--bin-dir DIR]`: put a copy of this script in the tool folder and the launcher in DIR (default
+    ~/.local/bin); a file there that is not a launcher of ours is never replaced (exit 2)."""
+    _, values, rest = take_args(args, (), ("--bin-dir",))
+    if rest:
+        raise UsageError(say("bad_command", command="install " + " ".join(safe(a[:ERROR_TOKEN_LIMIT]) for a in rest)))
+    folder = bin_dir_option(values["--bin-dir"])
+    launcher, copy = install(cdir, folder)
+    print(say("install_done", launcher=safe(str(launcher)), copy=safe(str(copy))))
+    if not on_path(folder):
+        print(say("install_path", dir=safe(str(folder)), line='export PATH=%s:"$PATH"' % shlex.quote(safe(str(folder)))))
+    return 0
+
+
+def cmd_uninstall(args, cdir) -> int:
+    """`uninstall [--bin-dir DIR] [--purge]`: remove the launcher (only one of ours) and the copy; --purge also
+    deletes the index (its files in the tool folder, nothing else). Claude Code's data is never touched."""
+    flags, values, rest = take_args(args, ("--purge",), ("--bin-dir",))
+    if rest:
+        raise UsageError(say("bad_command", command="uninstall " + " ".join(safe(a[:ERROR_TOKEN_LIMIT]) for a in rest)))
+    launcher = bin_dir_option(values["--bin-dir"]) / LAUNCHER_NAME
+    state, copy, acted = launcher_state(launcher), copy_path(cdir), False
+    if state == "ours":
+        os.unlink(launcher)
+        print(say("uninstall_removed", path=safe(str(launcher))))
+        acted = True
+    elif state == "foreign":
+        print(say("uninstall_kept", path=safe(str(launcher))))
+        acted = True
+    if os.path.lexists(copy):
+        os.unlink(copy)
+        print(say("uninstall_removed", path=safe(str(copy))))
+        acted = True
+    if "--purge" in flags:
+        print(say("purged", count=purge_index(cdir)))
+        acted = True
+    try:
+        os.rmdir(tool_dir(cdir))  # only an empty folder goes; the index or anything else in it stays
+    except OSError:
+        pass
+    if not acted:
+        print(say("uninstall_none"))
+    return 0
+
+
+def cmd_status(args, cdir) -> int:
+    """`status [--bin-dir DIR]`: the launcher, the installed copy against this script's version, and the index.
+    Exit 0 when launcher and copy are installed and current, else 1. It changes nothing."""
+    _, values, rest = take_args(args, (), ("--bin-dir",))
+    if rest:
+        raise UsageError(say("bad_command", command="status " + " ".join(safe(a[:ERROR_TOKEN_LIMIT]) for a in rest)))
+    folder = bin_dir_option(values["--bin-dir"])
+    launcher, copy, healthy = folder / LAUNCHER_NAME, copy_path(cdir), True
+    state, shown = launcher_state(launcher), safe(str(launcher))
+    if state == "ours":
+        print(say("st_launcher_ok" if on_path(folder) else "st_launcher_nopath", path=shown))
+    else:
+        healthy = False
+        print(say("st_launcher_none" if state == "none" else "st_launcher_foreign", path=shown))
+    if not os.path.lexists(copy):
+        healthy = False
+        print(say("st_copy_none", path=safe(str(copy))))
+    else:
+        version = copy_version(copy)
+        if version is None:
+            healthy = False
+            print(say("st_copy_unknown", path=safe(str(copy))))
+        elif version != VERSION:
+            healthy = False
+            print(say("st_copy_stale", path=safe(str(copy)), version=safe(version), current=VERSION))
+        else:
+            print(say("st_copy_ok", path=safe(str(copy)), version=version))
+    summary = index_summary(cdir)
+    if summary is None:
+        print(say("st_index_none"))
+    elif summary is False:
+        print(say("st_index_bad"))
+    else:
+        count, size, fts = summary
+        print(say("st_index", count=count, size=human_size(size), fts=say("yes" if fts else "no")))
+    return 0 if healthy else 1
+
+
 # ---------------------------------------------------------------- UI
 
 SEARCH_DELAY = 0.25  # seconds without a key before the query being typed runs
@@ -3223,7 +3476,8 @@ def cmd_purge(args, cdir) -> int:
     return 0
 
 
-COMMANDS = {"search": cmd_search, "show": cmd_show, "index": cmd_index, "purge": cmd_purge}
+COMMANDS = {"search": cmd_search, "show": cmd_show, "index": cmd_index, "purge": cmd_purge,
+            "install": cmd_install, "uninstall": cmd_uninstall, "status": cmd_status}
 
 
 def take_option(args, name):
