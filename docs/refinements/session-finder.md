@@ -1,6 +1,6 @@
 # Refinement: session-finder
 
-- **Status:** **shelved on 2026-10-14, not to be implemented for now.** Reason given by the owner: it does not seem useful. The scope is closed (two critic rounds, then all eight decisions approved in an ar-board panel) and the implementation design is kept below so the work can be resumed without redoing the analysis. Nothing has been built.
+- **Status:** shelved on 2026-10-14 (the owner: it does not seem useful), **reopened on 2026-12-02 as a terminal UI, see `session-finder-tui.md`**, which replaces this scope; built as session-finder 0.1.0. The analysis below (two critic rounds, eight decisions approved in an ar-board panel) is kept as the reference for the transcript format.
 - **Date:** 2026-10-14
 - **Backlog entry:** #21, still unscored (the gap check below raises its utility; scoring is left to the owner). Effort: **L as a whole; M for milestone M1 alone** (the first draft said S-M; both critics called that unrealistic).
 - **Goal set by the owner:** a *very useful* iTerm2 toolbelt for people who work with an LLM (Claude Code): choose which directory is watched, filter, show each session with a quick description and, when possible, its last-update date; when a session is found, open it. The owner accepts the iTerm2 frictions (a non-stdlib registration script, a separate install step, macOS and iTerm2 only).

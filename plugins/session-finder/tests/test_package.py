@@ -1,13 +1,14 @@
 import contextlib
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from helpers import ROOT, SCRIPT, load_sync
+from helpers import ROOT, SCRIPT, SKILL, load_sync
 
 sync = load_sync()
 
@@ -34,6 +35,14 @@ class RepositoryStateTest(unittest.TestCase):
         manifest = json.loads((ROOT / sync.PLUGIN).read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "session-finder")
         self.assertEqual(manifest["homepage"], "https://github.com/dvwinck/capybara-toolbox")
+
+    def test_the_skill_names_itself_and_runs_its_script(self):
+        text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+        fm = re.match(r"---\nname: (.*)\ndescription: (.*)\n---\n", text)
+        self.assertEqual(fm.group(1), "session-finder")
+        self.assertIn("/session-finder:session-finder", fm.group(2))
+        self.assertIn('python3 -I "${CLAUDE_SKILL_DIR}/scripts/session_finder.py"', text)
+        self.assertIn("Base directory for this skill", text)
 
     def test_the_script_has_no_machine_specific_path(self):
         text = SCRIPT.read_text(encoding="utf-8")

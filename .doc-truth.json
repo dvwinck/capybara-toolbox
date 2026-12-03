@@ -63,7 +63,10 @@
     "hooks/hooks.json",
     "inject-timestamp.sh",
     "reply-header.py",
-    "settings.json"
+    "settings.json",
+    "index.sqlite",
+    "session-finder",
+    "Enter/F3"
   ],
   "allow": []
 }
