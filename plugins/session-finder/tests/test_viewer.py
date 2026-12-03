@@ -74,6 +74,28 @@ class LoadMessagesTests(ViewerCase):
         self.assertTrue(tools[1].detail.endswith("\n\n/w/app"))
         self.assertEqual(len(msgs), 3)  # the orphan became nothing, a result is never a prompt
 
+    def test_odd_tool_ids_do_not_break_loading(self):
+        odd = rec("user", message={"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": ["x"], "content": "a"},
+            {"type": "tool_result", "tool_use_id": {"k": 1}, "content": "b"},
+            {"type": "tool_result", "content": "c"}]})
+        records = [assistant([{"type": "tool_use", "id": ["t"], "name": "Bash", "input": {"command": "ls"}},
+                              {"type": "tool_use", "id": {"k": 1}, "name": "Bash", "input": {"command": "pwd"}},
+                              tool_use("Bash", {"command": "id"}, "ok")]),
+                   odd, tool_result("ok", "fine")]
+        msgs, _ = self.load(records)
+        self.assertEqual([m.text for m in msgs], ["\u25b8 Bash: ls", "\u25b8 Bash: pwd", "\u25b8 Bash: id"])
+        self.assertTrue(msgs[2].detail.endswith("\n\nfine"))
+        self.assertEqual(json.loads(msgs[0].detail), {"command": "ls"})  # no stray result joined to it
+
+    def test_a_crlf_result_keeps_its_line_ends(self):
+        msgs, _ = self.load([assistant([tool_use("Bash", {"command": "ls"}, "t1")]),
+                             tool_result("t1", "line1\r\nline2\r\n")])
+        self.assertTrue(msgs[0].detail.endswith("\n\nline1\nline2\n"))
+        self.assertNotIn("\ufffd", msgs[0].detail)
+        crlf_input = self.load([assistant([tool_use("Write", {"content": "a\r\nb"}, "t2")])])[0][0]
+        self.assertNotIn("\ufffd", crlf_input.detail)
+
     def test_a_call_without_a_result_has_only_its_input(self):
         msgs, _ = self.load([assistant([tool_use("Bash", {"command": "ls"}, "t1")])])
         self.assertEqual(json.loads(msgs[0].detail), {"command": "ls"})

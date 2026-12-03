@@ -1498,7 +1498,7 @@ def _tool_message(offset: int, ts, block: dict) -> Message:
     except (ValueError, TypeError, RecursionError):
         detail = ""
     return Message(offset, "agent" if agent else "tool", ts, "%s %s" % (TOOL_MARK, clean_text(line, TOOL_SUMMARY + 60)),
-                   safe(_cap(detail, MAX_DETAIL)))
+                   _screen(_cap(detail, MAX_DETAIL)))
 
 
 def load_messages(path: Path) -> list:
@@ -1518,10 +1518,11 @@ def load_messages(path: Path) -> list:
                 if text is not None:
                     messages.append(Message(offset, "user", ts, _body(text)))
                 for block in content_blocks(record):
-                    call = calls.pop(block.get("tool_use_id"), None) if block.get("type") == "tool_result" else None
+                    wanted = block.get("tool_use_id") if block.get("type") == "tool_result" else None
+                    call = calls.pop(wanted, None) if isinstance(wanted, str) else None
                     if call is not None:
                         both = (call.detail + "\n\n" if call.detail else "") + _result_text(block)
-                        call.detail = safe(_cap(both, MAX_DETAIL))
+                        call.detail = _screen(_cap(both, MAX_DETAIL))
             elif kind == "assistant":
                 for block in content_blocks(record):
                     btype = block.get("type")
