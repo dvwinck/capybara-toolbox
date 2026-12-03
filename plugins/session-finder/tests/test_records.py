@@ -82,6 +82,13 @@ class RecordTests(SFCase):
         self.assertEqual(self.sf.safe(s), "a�[31m�b\nc\td")
         self.assertEqual(self.sf.safe("\x85\x9b⁦‏‎"), "�" * 5)
 
+    def test_safe_replaces_lone_surrogates(self):
+        # json.loads turns the escape JSON.stringify writes for a cut surrogate pair into a lone surrogate
+        text = json.loads('"a\\ud800b\\udc00c"')
+        self.assertEqual(self.sf.safe(text), "a�b�c")
+        self.assertEqual(self.sf.clean_text(text, 10).encode("utf-8"), "a�b�c".encode("utf-8"))
+        self.assertEqual(self.sf.safe("pair \U0001F600 kept"), "pair \U0001F600 kept")
+
     def test_clean_text_collapses_and_caps(self):
         self.assertEqual(self.sf.clean_text("a \n\n b" + "x" * 100, 10), "a bxxxxxx…")
         self.assertEqual(self.sf.clean_text("short", 10), "short")

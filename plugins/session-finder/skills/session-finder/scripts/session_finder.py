@@ -104,7 +104,7 @@ def tool_dir(cdir):
 # ---------------------------------------------------------------- reading records
 
 _ISO_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?\s*(Z|[+-]\d{2}:?\d{2})?$")
-_UNSAFE_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f]")
+_UNSAFE_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f\ud800-\udfff]")
 
 
 def parse_ts(value) -> Optional[float]:
@@ -181,8 +181,9 @@ def prompt_text(record: dict) -> Optional[str]:
 
 
 def safe(text: str) -> str:
-    """Transcript text as data: control characters (but not newline or tab) and the bidirectional overrides
-    become U+FFFD, so that nothing in a transcript can move the cursor or reorder what is shown."""
+    """Transcript text as data: control characters (but not newline or tab), the bidirectional overrides and
+    lone surrogates (json.loads makes them from the escape of a cut surrogate pair; no encoder takes them) become
+    U+FFFD, so that nothing in a transcript can move the cursor, reorder what is shown or fail to encode."""
     return _UNSAFE_RE.sub("\ufffd", text)
 
 
@@ -384,6 +385,10 @@ TOOL_SUMMARY = 200  # characters kept of a tool call's summary
 SUMMARY_FIELDS = ("command", "file_path", "path", "pattern", "url", "description")
 HISTORY = "history.jsonl"  # the prompt history, and its key in `info`
 HISTORY_KEY = "history:"  # prefix of the key of a session known only from the prompt history
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+# what may go wrong with one file's content (a value SQLite cannot bind, a record of an unexpected shape): that
+# file is skipped and keeps its row, the rest of the run is committed
+FILE_ERRORS = (OSError, ValueError, TypeError, sqlite3.InterfaceError, sqlite3.ProgrammingError, sqlite3.DataError)
 _SLASH_RE = re.compile(r"/[A-Za-z0-9][\w:-]*(?:\s|$)")  # `/clear`, `/resume ID`; not a path such as `/tmp/x`
 
 TABLES_SQL = (
@@ -486,6 +491,8 @@ def scan_transcripts(cdir: Path) -> dict:
     except OSError:
         return found
     for folder in folders:
+        if _SURROGATE_RE.search(folder.name):
+            continue  # a name that is not UTF-8 (os.scandir escapes it): no key SQLite can store maps back to it
         try:
             if not folder.is_dir(follow_symlinks=False):
                 continue
@@ -635,7 +642,12 @@ class Index:
                 self._drop(key)
                 counts["removed"] += 1
             # a removed transcript may leave its session known only from the history, whose lines were skipped
-            counts["history"] = self._history(cdir / HISTORY, whole=counts["removed"] > 0)
+            self.conn.execute("SAVEPOINT sf_history")
+            try:
+                counts["history"] = self._history(cdir / HISTORY, whole=counts["removed"] > 0)
+            except FILE_ERRORS:  # the history stays as it was; the next run tries again
+                self.conn.execute("ROLLBACK TO sf_history")
+            self.conn.execute("RELEASE sf_history")
             self.conn.execute("COMMIT")
         except BaseException:
             if self.conn.in_transaction:
@@ -650,7 +662,7 @@ class Index:
 
     def _transcript(self, key: str, found: tuple, row) -> Optional[str]:
         """Index one transcript; the kind of change ("added", "appended", "rebuilt"), or None when nothing was
-        read (unchanged, or unreadable: then its row stays as it was)."""
+        read (unchanged, or unreadable or failing with one of FILE_ERRORS: then its row stays as it was)."""
         path, folder, sid, st = found
         builder, start, kind = None, 0, "added"
         if row is not None:
@@ -680,7 +692,7 @@ class Index:
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (key, sid, st.st_ino, max(st.st_size, offset), st.st_mtime_ns, offset,
                  json.dumps(builder.state()), json.dumps(meta), meta["last_ts"]))
-        except OSError:
+        except FILE_ERRORS:
             self.conn.execute("ROLLBACK TO sf_file")
             self.conn.execute("RELEASE sf_file")
             return None
@@ -702,7 +714,11 @@ class Index:
         return offset
 
     def _insert(self, rows: list) -> None:
-        self.conn.executemany("INSERT INTO messages(key, ts, role, offset, text) VALUES (?, ?, ?, ?, ?)", rows)
+        """Store message rows. Every indexed text passes here, and a lone surrogate (which SQLite cannot bind)
+        becomes U+FFFD. Meta and state are bound as ASCII JSON, and keys come from UUID names and UTF-8 folders."""
+        self.conn.executemany("INSERT INTO messages(key, ts, role, offset, text) VALUES (?, ?, ?, ?, ?)",
+                              [(key, ts, role, offset, _SURROGATE_RE.sub("\ufffd", text))
+                               for key, ts, role, offset, text in rows])
         rows.clear()
 
     # -- the prompt history

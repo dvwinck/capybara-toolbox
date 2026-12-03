@@ -274,6 +274,94 @@ class IndexTests(IndexCase):
         self.assertEqual(idx.session("history:" + SID_3)["first_prompt"], "the only one now")
         self.assertEqual(sf.parse_ts(MS0), idx.session("history:" + SID_3)["first_ts"])
 
+    def test_lone_surrogates_never_stop_the_index(self):
+        # JavaScript string slicing cuts surrogate pairs; JSON.stringify writes the half as "\ud83d", json.loads
+        # turns it into a lone surrogate, which SQLite cannot bind
+        bad = json.loads('"cut \\ud83d pair"')
+        write_session(self.cdir, APP, SID_1, [user("good prompt")])
+        write_session(self.cdir, APP, SID_2, [user(bad), assistant([{"type": "text", "text": bad},
+                                                                     tool_use("Bash", {"command": bad}, "t1")])])
+        (self.cdir / "history.jsonl").write_bytes(lines([hist(SID_3, json.loads('"hist \\udc00 prompt"'), MS0)]))
+        self.assertIn(b"\\ud83d", (self.cdir / "projects" / APP / (SID_2 + ".jsonl")).read_bytes())
+        idx = self.open()
+        self.assertEqual(idx.update(self.cdir), counts(added=2, history=1))
+        self.assertEqual(self.texts(idx, key_of(APP, SID_1)), [("user", "good prompt")])
+        self.assertEqual(self.texts(idx, key_of(APP, SID_2)),
+                         [("user", "cut � pair"), ("claude", "cut � pair"), ("tool", "Bash: cut � pair")])
+        self.assertEqual(self.texts(idx, "history:" + SID_3), [("user", "hist � prompt")])
+        self.assertEqual(idx.session(key_of(APP, SID_2))["first_prompt"], "cut � pair")
+        self.assertEqual(idx.session("history:" + SID_3)["title"], "hist � prompt")
+        self.assertEqual(idx.update(self.cdir), ZERO)
+        if HAS_FTS5:
+            self.assertEqual(self.fts_count(idx, "pair"), 3)
+
+    def test_a_file_that_fails_is_skipped_and_the_rest_is_indexed(self):
+        sf = self.sf
+        k1, k2, k3 = key_of(APP, SID_1), key_of(APP, SID_2), key_of(WEB, SID_3)
+        p1 = write_session(self.cdir, APP, SID_1, [user("one")])
+        p2 = write_session(self.cdir, APP, SID_2, [user("two")])
+        idx = self.open()
+        idx.update(self.cdir)
+        append(p1, [user("boom")])
+        append(p2, [user("more")])
+        write_session(self.cdir, WEB, SID_3, [user("boom too")])
+        (self.cdir / "history.jsonl").write_bytes(lines([hist(SID_3.replace("3", "4"), "from history", MS0)]))
+        real = sf.index_entries
+
+        def failing(record):
+            if "boom" in (sf.prompt_text(record) or ""):
+                raise UnicodeEncodeError("utf-8", "boom", 0, 1, "surrogates not allowed")
+            return real(record)
+
+        def no_history(agg):
+            raise ValueError("unexpected")
+
+        with mock.patch.object(sf, "index_entries", failing), mock.patch.object(sf, "history_meta", no_history):
+            self.assertEqual(idx.update(self.cdir), counts(appended=1))
+        self.assertEqual(self.texts(idx, k1), [("user", "one")])
+        self.assertEqual(idx.session(k1)["prompts"], 1)
+        self.assertIsNone(idx.session(k3))
+        self.assertEqual(idx.session(k2)["prompts"], 2)
+        self.assertEqual([m["key"] for m in idx.sessions() if m["history_only"]], [])
+        self.assertEqual(idx.update(self.cdir), counts(added=1, appended=1, history=1))  # what was skipped is read
+        self.assertEqual(self.texts(idx, k1), [("user", "one"), ("user", "boom")])
+        self.assertEqual(self.texts(idx, k3), [("user", "boom too")])
+
+    def test_a_folder_name_that_is_not_utf8_is_skipped(self):
+        sf = self.sf
+        projects = self.cdir / "projects"
+        projects.mkdir()
+        bad = os.path.join(os.fsencode(projects), b"-w-caf\xe9")
+        try:
+            os.mkdir(bad)
+            simulated = None
+        except OSError:  # APFS takes UTF-8 names only: show the scan the name os.scandir gives on Linux
+            bad = os.fsencode(projects / "-w-cafe")
+            os.mkdir(bad)
+            simulated = "-w-caf\udce9"
+        with open(os.path.join(bad, (SID_1 + ".jsonl").encode()), "wb") as fh:
+            fh.write(lines([user("in a latin-1 folder")]))
+        write_session(self.cdir, APP, SID_2, [user("fine")])
+        real_scandir = os.scandir
+
+        class Renamed:
+            def __init__(self, entry):
+                self.entry, self.name, self.path = entry, simulated, entry.path
+
+            def __getattr__(self, attr):
+                return getattr(self.entry, attr)
+
+        def scandir(path):
+            entries = list(real_scandir(path))
+            if simulated and Path(path) == projects:
+                return [Renamed(e) if e.name == "-w-cafe" else e for e in entries]
+            return entries
+
+        idx = self.open()
+        with mock.patch.object(sf.os, "scandir", scandir):
+            self.assertEqual(idx.update(self.cdir), counts(added=1))
+        self.assertEqual([m["key"] for m in idx.sessions()], [key_of(APP, SID_2)])
+
     def test_a_corrupt_index_is_rebuilt(self):
         sf = self.sf
         path = sf.index_path(self.cdir)
