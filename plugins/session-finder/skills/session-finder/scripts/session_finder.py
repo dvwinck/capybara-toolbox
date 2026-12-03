@@ -11,17 +11,19 @@ It never changes Claude Code's data. Its own files (the index) live in `<claude 
 Python 3.9+ standard library only; no network.
 
 Usage:
+  python3 -I session_finder.py [--query TEXT]      # the browser (needs a terminal)
   python3 -I session_finder.py --help [--lang en|pt-BR] [--claude-dir DIR]
 
 Every command takes --lang en|pt-BR (default: CAPYBARA_LANG, then en) and --claude-dir DIR (default:
 CLAUDE_CONFIG_DIR, then ~/.claude).
 
-Exit codes: 0 ok, 2 usage error.
+Exit codes: 0 ok, 1 nothing found (or a resume that could not start), 2 usage error or no terminal.
 """
 from __future__ import annotations
 
 import copy
 import json
+import locale
 import math
 import os
 import re
@@ -32,6 +34,8 @@ import stat
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -54,7 +58,8 @@ UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{
 
 MSG = {
     "en": {
-        "usage": "usage: session-finder [--lang en|pt-BR] [--claude-dir DIR] COMMAND\n"
+        "usage": "usage: session-finder [--lang en|pt-BR] [--claude-dir DIR] [COMMAND]\n"
+                 "  (no command) [--query TEXT]   the two-panel browser\n"
                  "  search WORDS... [--json] [--limit N] [--order time|relevance] [--all]\n"
                  "  show ID [--json]\n"
                  "  index [--rebuild]\n"
@@ -137,9 +142,55 @@ MSG = {
         "r_history_only": "this session is known only from the prompt history and cannot be resumed",
         "r_no_claude": "the claude command was not found",
         "r_running": "this session is open now",
+        "r_running_unknown": "this session may be open somewhere else: whether its process is alive cannot be checked from here",
+        "ui_tty": "the browser needs a terminal; use the search or show command to print results",
+        "ui_indexing": "indexing {done}/{total}",
+        "ui_busy": "another session-finder is updating the index; showing what it has",
+        "ui_index_failed": "the index could not be updated: {e}",
+        "no_fts": "this SQLite has no FTS5: search is slower and not ranked",
+        "ui_count": "{count} sessions",
+        "ui_by_time": "by time",
+        "ui_by_relevance": "by relevance",
+        "ui_hidden": "all",
+        "ui_detail": "Detail",
+        "ui_loading": "reading the transcript...",
+        "ui_copied": "copied: {command}",
+        "ui_not_copied": "no clipboard tool was found; the command is:",
+        "ui_copied_plain": "the command was copied to the clipboard:",
+        "ui_command": "the command:",
+        "ui_pid": "pid {pid} ({kind})",
+        "ui_where": "directory: {cwd}",
+        "ui_since": "since {when}",
+        "ui_here": "resume here: {here}",
+        "ui_here_warning": "the session will then run with the settings and hooks of that directory",
+        "ui_no_here": "the directory this tool started in cannot be used either",
+        "ui_match": "match {n}/{total}",
+        "ui_no_terms": "no search terms",
+        "ui_search_error": "search failed: {e}",
+        "ui_resume_failed": "could not resume: {e}",
+        "ui_also": "also: {words}",
+        "b_ok": "OK",
+        "b_cancel": "Cancel",
+        "b_fork": "Fork",
+        "b_anyway": "Resume anyway",
+        "b_here": "Resume here",
+        "k_view": "Enter/F3 view",
+        "k_resume": "F5 resume",
+        "k_copy": "y copy",
+        "k_search": "/ search",
+        "k_order": "F2 order",
+        "k_hidden": "a all",
+        "k_panel": "Tab panel",
+        "k_quit": "F10 quit",
+        "k_match": "n/N match",
+        "k_tool": "Enter tool",
+        "k_thinking": "t thinking",
+        "k_ends": "g/G top/end",
+        "k_back": "q back",
     },
     "pt-BR": {
-        "usage": "uso: session-finder [--lang en|pt-BR] [--claude-dir DIR] COMANDO\n"
+        "usage": "uso: session-finder [--lang en|pt-BR] [--claude-dir DIR] [COMANDO]\n"
+                 "  (sem comando) [--query TEXTO]   o navegador de dois paineis\n"
                  "  search PALAVRAS... [--json] [--limit N] [--order time|relevance] [--all]\n"
                  "  show ID [--json]\n"
                  "  index [--rebuild]\n"
@@ -222,6 +273,51 @@ MSG = {
         "r_history_only": "esta sessao so existe no historico de prompts e nao pode ser retomada",
         "r_no_claude": "o comando claude nao foi encontrado",
         "r_running": "esta sessao esta aberta agora",
+        "r_running_unknown": "esta sessao pode estar aberta em outro lugar: daqui nao da para conferir se o processo dela esta vivo",
+        "ui_tty": "o navegador precisa de um terminal; use o comando search ou show para imprimir resultados",
+        "ui_indexing": "indexando {done}/{total}",
+        "ui_busy": "outro session-finder esta atualizando o indice; mostrando o que ele tem",
+        "ui_index_failed": "o indice nao pode ser atualizado: {e}",
+        "no_fts": "este SQLite nao tem FTS5: a busca e mais lenta e sem ordem de relevancia",
+        "ui_count": "{count} sessoes",
+        "ui_by_time": "por data",
+        "ui_by_relevance": "por relevancia",
+        "ui_hidden": "todas",
+        "ui_detail": "Detalhe",
+        "ui_loading": "lendo a transcricao...",
+        "ui_copied": "copiado: {command}",
+        "ui_not_copied": "nenhuma ferramenta de area de transferencia foi encontrada; o comando e:",
+        "ui_copied_plain": "o comando foi copiado para a area de transferencia:",
+        "ui_command": "o comando:",
+        "ui_pid": "pid {pid} ({kind})",
+        "ui_where": "diretorio: {cwd}",
+        "ui_since": "desde {when}",
+        "ui_here": "retomar aqui: {here}",
+        "ui_here_warning": "a sessao vai rodar com as configuracoes e hooks desse diretorio",
+        "ui_no_here": "o diretorio onde esta ferramenta foi aberta tambem nao pode ser usado",
+        "ui_match": "ocorrencia {n}/{total}",
+        "ui_no_terms": "nenhum termo de busca",
+        "ui_search_error": "a busca falhou: {e}",
+        "ui_resume_failed": "nao foi possivel retomar: {e}",
+        "ui_also": "tambem: {words}",
+        "b_ok": "OK",
+        "b_cancel": "Cancelar",
+        "b_fork": "Fork",
+        "b_anyway": "Retomar assim mesmo",
+        "b_here": "Retomar aqui",
+        "k_view": "Enter/F3 ver",
+        "k_resume": "F5 retomar",
+        "k_copy": "y copiar",
+        "k_search": "/ buscar",
+        "k_order": "F2 ordem",
+        "k_hidden": "a todas",
+        "k_panel": "Tab painel",
+        "k_quit": "F10 sair",
+        "k_match": "n/N ocorrencia",
+        "k_tool": "Enter ferramenta",
+        "k_thinking": "t raciocinio",
+        "k_ends": "g/G inicio/fim",
+        "k_back": "q voltar",
     },
 }
 
@@ -2052,6 +2148,816 @@ def copy_text(text: str, which=None, run=None) -> bool:
     return False
 
 
+# ---------------------------------------------------------------- UI
+
+SEARCH_DELAY = 0.25  # seconds without a key before the query being typed runs
+TICK_MS = 100  # the main loop wakes this often to see the indexing and the search delay
+MIN_COLS, MIN_ROWS = 80, 24  # below this only the focused panel is drawn, at full width
+LIST_SHARE = 0.55  # of the width, for the list
+DETAIL_LINES = 6  # physical lines one detail value may take
+ESC_DELAY_MS = 25
+KEYS = {  # action -> the MSG id of its footer label
+    "view": "k_view", "resume": "k_resume", "copy": "k_copy", "search": "k_search", "order": "k_order",
+    "hidden": "k_hidden", "panel": "k_panel", "quit": "k_quit", "match": "k_match", "tool": "k_tool",
+    "thinking": "k_thinking", "ends": "k_ends", "back": "k_back",
+}
+# most important first: a narrow terminal cuts the footer from the right (both fit in 80 columns up to `quit`/`back`)
+LIST_FOOTER = ("view", "resume", "copy", "search", "order", "panel", "quit", "hidden")
+VIEW_FOOTER = ("match", "search", "tool", "thinking", "resume", "back", "ends")
+
+
+def marked_parts(text: str, width: int, encoding: str = "utf-8") -> list:
+    """[(part, highlighted)]: a line with HL_ON/HL_OFF split at the markers, each part clipped on its own (clip
+    would turn a marker into U+FFFD), all of them together at most `width` cells; the part that is cut ends
+    with the ellipsis and nothing follows it."""
+    out, room, on = [], width, False
+    for piece in re.split("([%s%s])" % (HL_ON, HL_OFF), text):
+        if piece in (HL_ON, HL_OFF):
+            on = piece == HL_ON
+            continue
+        if not piece or room <= 0:
+            continue
+        shown = clip(piece, room, encoding)
+        out.append((shown, on))
+        room = 0 if shown != _drawable(safe(piece).translate(_SPACES), encoding) else room - cell_width(shown)
+    return out
+
+
+def tail_fit(text: str, width: int, encoding: str = "utf-8") -> str:
+    """The end of `text` that fits in `width` cells (a line being typed shows where the typing is)."""
+    text = _drawable(safe(text).translate(_SPACES), encoding)
+    while text and cell_width(text) > max(width, 0):
+        text = text[1:]
+    return text
+
+
+class _Cancelled(Exception):
+    """The browser is closing: the background update stops (its transaction is rolled back)."""
+
+
+class IndexJob:
+    """`Index.update` in a thread of its own, with its own Index (a SQLite connection belongs to the thread
+    that opened it). It never touches curses; the main loop reads `snapshot()`."""
+
+    def __init__(self, cdir: Path):
+        self.cdir = Path(cdir)
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.state = (0, 0, False, None, None)  # (done, total, finished, counts, error)
+        self.thread = threading.Thread(target=self._run, name="session-finder-index", daemon=True)
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def snapshot(self) -> tuple:
+        with self.lock:
+            return self.state
+
+    def cancel(self, wait: float = BUSY_TIMEOUT + 1) -> None:
+        self.stop.set()
+        if self.thread.is_alive():
+            self.thread.join(wait)
+
+    def _progress(self, done: int, total: int) -> None:
+        if self.stop.is_set():
+            raise _Cancelled()
+        with self.lock:
+            self.state = (done, total, False, None, None)
+
+    def _run(self) -> None:
+        counts, error = None, None
+        try:
+            idx = Index(index_path(self.cdir))
+            try:
+                counts = idx.update(self.cdir, self._progress)
+            finally:
+                idx.close()
+        except _Cancelled:
+            pass
+        except Exception as exc:  # a thread must not print over the screen: the main loop shows it
+            error = safe(str(exc))[:ERROR_TOKEN_LIMIT * 4]
+        with self.lock:
+            self.state = (self.state[0], self.state[1], True, counts, error)
+
+
+class App:
+    """The two-panel browser. `curses` is handed in (the module never imports it at load time); `run` is what
+    curses.wrapper calls, and returns the ResumePlan to run once the terminal is back, or None."""
+
+    def __init__(self, curses, index: Index, job: IndexJob, cdir: Path, lang: str, query: str, here: Optional[str]):
+        self.c, self.index, self.job, self.cdir, self.lang = curses, index, job, Path(cdir), lang
+        self.query, self.here = query, here
+        self.editing = False
+        self.focus = "list"  # or "detail"
+        self.order, self.show_hidden = "time", False
+        self.hits, self.rows, self.row_of, self.end_of = [], [], {}, {}
+        self.sel = self.top = self.detail_top = 0
+        self.terms: list = []
+        self.notices: list = []  # stay until the browser closes
+        self.flash = ""  # until the next key
+        self.errors: list = []  # of the query
+        self.due = None  # when the query being typed runs
+        self.indexing = ""
+        self.running = running_sessions(self.cdir)
+        self.scr = None
+        self.enc = "utf-8"
+        self.attr: dict = {}
+        self.key_names: dict = {}
+
+    # -- small helpers
+
+    def t(self, msg_id: str, **values) -> str:
+        text = _msg(self.lang, msg_id)
+        return text.format(**values) if values else text
+
+    def size(self) -> tuple:
+        return self.scr.getmaxyx()
+
+    def put(self, y: int, x: int, text: str, width: int, attr: int = 0, fill: bool = False) -> int:
+        """Draw `text` clipped to `width` cells (padded when `fill`); the cells used. Never raises for the
+        edges of the screen."""
+        if width <= 0 or y < 0 or x < 0:
+            return 0
+        shown = clip(text, width, self.enc)
+        used = cell_width(shown)
+        if fill and used < width:
+            shown, used = shown + " " * (width - used), width
+        try:
+            self.scr.addstr(y, x, shown, attr)
+        except self.c.error:
+            pass  # the bottom-right cell, or a screen that shrank meanwhile
+        return used
+
+    def put_marked(self, y: int, x: int, text: str, width: int, attr: int = 0, fill: bool = False) -> None:
+        used = 0
+        for part, on in marked_parts(text, width, self.enc):
+            used += self.put(y, x + used, part, width - used, (attr ^ self.c.A_REVERSE) | self.c.A_BOLD if on else attr)
+        if fill and used < width:
+            self.put(y, x + used, " " * (width - used), width - used, attr)
+
+    def setup(self, stdscr) -> None:
+        c = self.c
+        self.scr = stdscr
+        self.enc = getattr(stdscr, "encoding", None) or locale.getpreferredencoding(False)
+        for call in (lambda: c.curs_set(0), lambda: c.set_escdelay(ESC_DELAY_MS)):
+            try:
+                call()
+            except (c.error, AttributeError):  # set_escdelay is Python 3.9+, curs_set may be unsupported
+                pass
+        stdscr.keypad(True)
+        stdscr.timeout(TICK_MS)
+        self.key_names = {c.KEY_UP: "up", c.KEY_DOWN: "down", c.KEY_LEFT: "left", c.KEY_RIGHT: "right",
+                          c.KEY_PPAGE: "pgup", c.KEY_NPAGE: "pgdn", c.KEY_HOME: "home", c.KEY_END: "end",
+                          c.KEY_ENTER: "enter", c.KEY_BACKSPACE: "backspace", c.KEY_RESIZE: "resize",
+                          c.KEY_BTAB: "btab"}
+        self.key_names.update({c.KEY_F0 + n: "f%d" % n for n in range(1, 13)})
+        bold = c.A_BOLD
+        self.attr = {"day": bold, "head": bold, "tool": 0, "note": bold, "detail_label": bold}
+        if not c.has_colors():
+            return
+        try:  # curses.wrapper has called start_color(), which paints white on black: give the terminal its own back
+            c.use_default_colors()
+        except c.error:
+            return
+        if os.environ.get("NO_COLOR", "") != "":
+            return
+        try:
+            for n, colour in enumerate((c.COLOR_CYAN, c.COLOR_MAGENTA, c.COLOR_RED, c.COLOR_GREEN), 1):
+                c.init_pair(n, colour, -1)
+        except c.error:
+            return
+        self.attr.update(day=bold | c.color_pair(1), head=bold | c.color_pair(1), tool=c.color_pair(2),
+                         note=bold | c.color_pair(3), detail_label=bold | c.color_pair(4))
+
+    def read_key(self) -> Optional[str]:
+        """The next key as a name ("up", "f5", "enter", "esc"...) or the character typed; None after TICK_MS."""
+        try:
+            key = self.scr.get_wch()
+        except self.c.error:
+            return None
+        if isinstance(key, int):
+            return self.key_names.get(key, "")
+        return {"\n": "enter", "\r": "enter", "\t": "tab", "\x1b": "esc", "\x7f": "backspace", "\b": "backspace",
+                "\x15": "ctrl-u"}.get(key, key)
+
+    # -- the list
+
+    def selected(self) -> Optional[Hit]:
+        return self.hits[self.sel] if 0 <= self.sel < len(self.hits) else None
+
+    def search_now(self) -> None:
+        self.due = None
+        now = datetime.now().astimezone()
+        query = parse_query(self.query, now)
+        self.errors = query.errors
+        keep = self.selected().meta.get("key") if self.selected() else None
+        try:
+            hits = search(self.index, query, order=self.order, show_hidden=self.show_hidden, running=self.running)
+        except sqlite3.Error as exc:
+            self.flash = self.t("ui_search_error", e=safe(str(exc)))
+            return
+        self.hits = hits
+        also = hits[0].also if hits else []
+        self.terms = list(query.words) + list(query.phrases) + list(also)
+        self.rows = list_rows(hits, self.running, now, self.lang)
+        self.row_of, self.end_of = {}, {}
+        for r, (_, n, _) in enumerate(self.rows):
+            if n >= 0:
+                self.row_of.setdefault(n, r)
+                self.end_of[n] = r
+        keys = [h.meta.get("key") for h in hits]
+        self.sel = keys.index(keep) if keep in keys else 0
+        self.top = self.detail_top = 0
+        self.scroll_list()
+
+    def list_height(self) -> int:
+        return max(self.panel_height() - 1, 1)
+
+    def panel_height(self) -> int:
+        height, _ = self.size()
+        return max(height - (2 if height >= 4 else 1 if height >= 3 else 0), 1)
+
+    def scroll_list(self) -> None:
+        if not self.hits:
+            self.top = 0
+            return
+        first, last, room = self.row_of[self.sel], self.end_of[self.sel], self.list_height()
+        if first > 0 and self.rows[first - 1][0] == "day":
+            first -= 1  # the day of the first session of a day comes into view with it
+        if first < self.top:
+            self.top = first
+        if last >= self.top + room:
+            self.top = max(last - room + 1, 0)
+        self.top = min(self.top, max(len(self.rows) - 1, 0))
+
+    def move(self, step: int) -> None:
+        if self.hits:
+            self.sel = min(max(self.sel + step, 0), len(self.hits) - 1)
+            self.detail_top = 0
+            self.scroll_list()
+
+    # -- polling the background update
+
+    def poll(self) -> bool:
+        """Read the background update; True when the screen must change."""
+        done, total, finished, counts, error = self.job.snapshot()
+        if not finished:
+            text = self.t("ui_indexing", done=done, total=total) if total else self.t("ui_indexing", done="-", total="-")
+            changed, self.indexing = text != self.indexing, text
+            return changed
+        if self.indexing is None:
+            return False
+        self.indexing = None
+        if error:
+            self.notices.append(self.t("ui_index_failed", e=error))
+        elif counts and counts.get("busy"):
+            self.notices.append(self.t("ui_busy"))
+        self.search_now()
+        return True
+
+    # -- drawing
+
+    def wide(self) -> bool:
+        height, width = self.size()
+        return width >= MIN_COLS and height >= MIN_ROWS
+
+    def draw(self, refresh: bool = True) -> None:
+        c = self.c
+        scr = self.scr
+        scr.erase()
+        height, width = self.size()
+        ph = self.panel_height()
+        if self.wide():
+            lw = int(width * LIST_SHARE)
+            self.draw_list(0, lw - 1, ph)
+            try:
+                scr.vline(0, lw - 1, c.ACS_VLINE, ph)
+            except c.error:
+                pass
+            self.draw_detail(lw, width - lw, ph)
+        elif self.focus == "detail":
+            self.draw_detail(0, width, ph)
+        else:
+            self.draw_list(0, width, ph)
+        if height >= 4:
+            self.draw_status(height - 2, width)
+        if height >= 3:
+            self.put(height - 1, 0, "  ".join(self.t(KEYS[a]) for a in LIST_FOOTER), width, c.A_REVERSE, fill=True)
+        cursor = 0
+        if self.editing and (self.wide() or self.focus == "list"):
+            shown = tail_fit(self.query, (int(width * LIST_SHARE) - 1 if self.wide() else width) - 3, self.enc)
+            try:
+                scr.move(0, min(2 + cell_width(shown), width - 1))
+                cursor = 1
+            except c.error:
+                pass
+        try:
+            c.curs_set(cursor)
+        except c.error:
+            pass
+        if refresh:
+            scr.refresh()
+
+    def draw_list(self, x: int, width: int, height: int) -> None:
+        c = self.c
+        line_attr = c.A_BOLD if self.editing else 0
+        shown = tail_fit(self.query, width - 3, self.enc)
+        self.put(0, x, "/ " + shown, width, line_attr | (c.A_UNDERLINE if self.editing else 0), fill=self.editing)
+        if not self.hits and not self.editing and self.indexing is None:
+            self.put(2, x + 1, self.t("no_match"), width - 1, self.attr["note"])
+        for k, (kind, n, text) in enumerate(self.rows[self.top:self.top + height - 1]):
+            y = k + 1
+            mine = n == self.sel and kind != "day"
+            base = (c.A_REVERSE if self.focus == "list" or not self.wide() else c.A_BOLD) if mine else 0
+            if kind == "day":
+                used = self.put(y, x, "-- " + text + " ", width, self.attr["day"])
+                try:
+                    self.scr.hline(y, x + used, c.ACS_HLINE, max(width - used, 0))
+                except c.error:
+                    pass
+            elif kind == "snippet":
+                self.put(y, x, "    ", width, base)
+                self.put_marked(y, x + 4, text, width - 4, base, fill=True)
+            else:
+                self.put(y, x, " " + text, width, base, fill=True)
+
+    def detail_lines(self, width: int) -> list:
+        """(label, value line) for the selected session, every value wrapped to the room it has."""
+        hit = self.selected()
+        if hit is None:
+            return []
+        now = datetime.now().astimezone()
+        run = self.running.get(str(hit.meta.get("id")).lower())
+        rows = detail_rows(hit.meta, run if isinstance(run, RunInfo) else None, now, self.lang)
+        if hit.meta.get("history_only"):
+            rows.append((self.t("f_history_only"), self.t("r_history_only")))
+        if hit.also:
+            rows.append(("", self.t("ui_also", words=", ".join(hit.also))))
+        label_w = min(max((cell_width(label) for label, _ in rows), default=0), 18)
+        room = max(width - label_w - 3, 8)
+        out = []
+        for label, value in rows:
+            pieces = textwrap.wrap(clean_text(str(value), MAX_DETAIL_VALUE), room) or [""]
+            for k, piece in enumerate(pieces[:DETAIL_LINES]):
+                out.append((label if k == 0 else "", piece, label_w))
+        return out
+
+    def draw_detail(self, x: int, width: int, height: int) -> None:
+        c = self.c
+        title_attr = c.A_REVERSE if self.focus == "detail" else c.A_BOLD
+        self.put(0, x, " " + self.t("ui_detail"), width, title_attr, fill=True)
+        lines = self.detail_lines(width)
+        self.detail_top = min(self.detail_top, max(len(lines) - (height - 1), 0))
+        for k, (label, value, label_w) in enumerate(lines[self.detail_top:self.detail_top + height - 1]):
+            self.put(k + 1, x + 1, label, label_w, self.attr["detail_label"])
+            self.put(k + 1, x + label_w + 3, value, width - label_w - 3)
+
+    def draw_status(self, y: int, width: int) -> None:
+        right = [self.t("ui_count", count=len(self.hits)),
+                 self.t("ui_by_relevance" if self.order == "relevance" else "ui_by_time")]
+        if self.show_hidden:
+            right.append(self.t("ui_hidden"))
+        right_text = clip("  ".join(right), max(width // 2, 1), self.enc)
+        left = [p for p in [self.indexing or "", self.flash] + self.errors + self.notices if p]
+        room = width - cell_width(right_text) - 2
+        self.put(y, 0, "  ".join(left), room, self.attr["note"])
+        self.put(y, max(width - cell_width(right_text) - 1, 0), right_text, cell_width(right_text))
+
+    # -- dialogs
+
+    def dialog(self, lines: list, buttons: list, backdrop) -> int:
+        """A box over the screen with `lines` and a row of `buttons`; the index chosen, 0 (the first, Cancel or
+        OK) for Esc or q. Nothing in it acts by itself. `backdrop(refresh)` draws what is behind it."""
+        choice, redraw = 0, True
+        while True:
+            if redraw:
+                self.draw_dialog(lines, buttons, choice, backdrop)
+            key = self.read_key()
+            redraw = key is not None
+            if key in ("left", "btab", "h"):
+                choice = (choice - 1) % len(buttons)
+            elif key in ("right", "tab", "l"):
+                choice = (choice + 1) % len(buttons)
+            elif key == "enter":
+                return choice
+            elif key in ("esc", "q", "f10"):
+                return 0
+
+    def draw_dialog(self, lines: list, buttons: list, choice: int, backdrop) -> None:
+        c = self.c
+        backdrop(False)
+        try:
+            c.curs_set(0)
+        except c.error:
+            pass
+        height, width = self.size()
+        box_w = max(min(width - 2, 72), 1)
+        text = []
+        for line in lines:
+            text.extend(textwrap.wrap(line, max(box_w - 4, 1)) or [""])
+        box_h = min(len(text) + 4, height)
+        top, left = max((height - box_h) // 2, 0), max((width - box_w) // 2, 0)
+        if box_h >= 3 and box_w >= 4:
+            for y in range(box_h):
+                self.put(top + y, left, "", box_w, 0, fill=True)
+            for y, line in enumerate(text[:box_h - 3]):
+                self.put(top + 1 + y, left + 2, line, box_w - 4)
+            x = left + 2
+            for k, name in enumerate(buttons):
+                x += self.put(top + box_h - 2, x, "[ %s ]" % name, left + box_w - 2 - x,
+                              c.A_REVERSE if k == choice else 0) + 2
+            self.border(top, left, box_h, box_w)
+        self.scr.refresh()
+
+    def border(self, top: int, left: int, height: int, width: int) -> None:
+        c, scr = self.c, self.scr
+        try:
+            scr.hline(top, left + 1, c.ACS_HLINE, width - 2)
+            scr.hline(top + height - 1, left + 1, c.ACS_HLINE, width - 2)
+            scr.vline(top + 1, left, c.ACS_VLINE, height - 2)
+            scr.vline(top + 1, left + width - 1, c.ACS_VLINE, height - 2)
+            scr.addch(top, left, c.ACS_ULCORNER)
+            scr.addch(top, left + width - 1, c.ACS_URCORNER)
+            scr.addch(top + height - 1, left, c.ACS_LLCORNER)
+            scr.addch(top + height - 1, left + width - 1, c.ACS_LRCORNER)  # raises in the screen's last cell
+        except c.error:
+            pass
+
+    def resume(self, hit: Hit, backdrop) -> Optional[ResumePlan]:
+        """The plan to run after a confirmed choice, or None. Whether the session is open is asked again now."""
+        meta = hit.meta
+        running = running_sessions(self.cdir)
+        ok = [self.t("b_ok")]
+        try:
+            plan = plan_resume(meta, running)
+        except ValueError:
+            self.dialog([self.t("r_history_only")], ok, backdrop)
+            return None
+        here_used, fork, unknown = None, False, str(meta.get("id")).lower() in running
+        while True:
+            if plan.status == "ok" and unknown and not fork:  # in `running` without a RunInfo: it may be open
+                choice = self.dialog([self.t("r_running_unknown")],
+                                     [self.t("b_cancel"), self.t("b_fork"), self.t("b_anyway")], backdrop)
+                if choice == 1:
+                    fork = True
+                    plan = plan_resume(meta, running, fork=True, here=here_used)
+                    continue
+                return plan if choice == 2 else None
+            if plan.status == "ok":
+                return plan
+            if plan.status == "history_only":
+                self.dialog([self.t("r_history_only")], ok, backdrop)
+                return None
+            if plan.status == "no_claude":
+                home = resumable_home(meta)
+                command = resume_command(home, plan.argv) if home else " ".join(plan.argv)
+                said = "ui_copied_plain" if copy_text(command) else "ui_not_copied"
+                self.dialog([self.t("r_no_claude"), self.t(said), command], ok, backdrop)
+                return None
+            if plan.status == "home_gone":
+                if here_used is not None or not usable_dir(self.here):
+                    self.dialog([self.t("r_home_gone"), self.t("ui_no_here")], ok, backdrop)
+                    return None
+                lines = [self.t("r_home_gone"), self.t("ui_here", here=self.here), self.t("ui_here_warning")]
+                if self.dialog(lines, [self.t("b_cancel"), self.t("b_here")], backdrop) != 1:
+                    return None
+                here_used = self.here
+                plan = plan_resume(meta, running, fork=fork, here=here_used)
+                continue
+            if plan.status == "running":
+                run = plan.run
+                when = _stamp(run.started, datetime.now().astimezone()) if run.started is not None else ""
+                lines = [self.t("r_running"), self.t("ui_pid", pid=run.pid, kind=run.kind or "-"),
+                         self.t("ui_where", cwd=clip(run.cwd, 300, self.enc))]
+                if when:
+                    lines.append(self.t("ui_since", when=when))
+                choice = self.dialog(lines, [self.t("b_cancel"), self.t("b_fork"), self.t("b_anyway")], backdrop)
+                if choice == 1:  # a new session from this one: nothing is shared with the open one
+                    fork = True
+                    plan = plan_resume(meta, running, fork=True, here=here_used)
+                    continue
+                return plan if choice == 2 else None
+            return None
+
+    def copy(self, hit: Hit) -> None:
+        meta = hit.meta
+        home = resumable_home(meta)
+        if home is None:
+            self.flash = self.t("r_history_only" if meta.get("history_only") else "r_home_gone")
+            return
+        command = resume_command(home, ["claude", "--resume", meta["id"]])
+        if copy_text(command):
+            self.flash = self.t("ui_copied", command=command)
+        else:
+            self.dialog([self.t("ui_not_copied"), command], [self.t("b_ok")], self.draw)
+
+    # -- the loop
+
+    def run(self, stdscr) -> Optional[ResumePlan]:
+        self.setup(stdscr)
+        if self.index.reset:
+            self.notices.append(self.t("index_rebuilt"))
+        if not self.index.fts:
+            self.notices.append(self.t("no_fts"))
+        self.search_now()
+        dirty = True
+        while True:
+            dirty = self.poll() or dirty
+            if self.due is not None and time.monotonic() >= self.due:
+                self.search_now()
+                dirty = True
+            if dirty:
+                self.draw()
+                dirty = False
+            key = self.read_key()
+            if key is None:
+                continue
+            dirty = True
+            self.flash = ""
+            result = self.on_key(key)
+            if result == "quit":
+                return None
+            if isinstance(result, ResumePlan):
+                return result
+
+    def on_key(self, key: str):
+        hit = self.selected()
+        if key in ("f10",) or (key == "q" and not self.editing):
+            return "quit"
+        if key == "resize":
+            self.scroll_list()
+            return None
+        if self.editing:
+            if key in ("esc", "enter", "tab"):
+                self.editing = False
+                if self.due is not None or key == "enter":
+                    self.search_now()
+                return None
+            if key == "backspace":
+                self.query = self.query[:-1]
+            elif key == "ctrl-u":
+                self.query = ""
+            elif len(key) == 1 and key.isprintable():
+                self.query += key
+            else:
+                return self.on_command(key, hit)
+            self.due = time.monotonic() + SEARCH_DELAY
+            return None
+        return self.on_command(key, hit)
+
+    def on_command(self, key: str, hit: Optional[Hit]):
+        page = max(self.list_height() // 2, 1)
+        if self.focus == "detail" and key in ("up", "k", "down", "j", "pgup", "pgdn", "home", "end"):
+            step = {"up": -1, "k": -1, "down": 1, "j": 1, "pgup": -page, "pgdn": page, "home": -10 ** 6,
+                    "end": 10 ** 6}[key]
+            self.detail_top = max(self.detail_top + step, 0)
+            return None
+        moves = {"up": -1, "k": -1, "down": 1, "j": 1, "pgup": -page, "pgdn": page, "home": -10 ** 9, "end": 10 ** 9}
+        if key in moves:
+            self.move(moves[key])
+        elif key == "/":
+            self.editing, self.focus = True, "list"
+        elif key in ("tab", "btab"):
+            self.focus = "detail" if self.focus == "list" else "list"
+        elif key == "f2":
+            self.order = "relevance" if self.order == "time" else "time"
+            self.search_now()
+        elif key == "a":
+            self.show_hidden = not self.show_hidden
+            self.search_now()
+        elif hit is None:
+            return None
+        elif key in ("enter", "f3"):
+            return self.view(hit)
+        elif key in ("f5", "r"):
+            return self.resume(hit, self.draw)
+        elif key == "y":
+            self.copy(hit)
+        return None
+
+    def view(self, hit: Hit):
+        meta = hit.meta
+        key = meta.get("key")
+        if meta.get("history_only") or not isinstance(key, str) or not key.startswith("projects/"):
+            self.dialog([self.t("r_history_only")], [self.t("b_ok")], self.draw)
+            return None
+        self.flash = self.t("ui_loading")
+        self.draw()
+        self.flash = ""
+        viewer = Viewer(self, hit, load_messages(self.cdir / key))
+        return viewer.run()
+
+
+class Viewer:
+    """The conversation of one session, full screen and read-only."""
+
+    def __init__(self, app: App, hit: Hit, messages: list):
+        self.app, self.hit, self.messages = app, hit, messages
+        self.expanded: set = set()
+        self.thinking = False
+        self.terms = list(app.terms)
+        self.width = None
+        self.lines: list = []
+        self.matches: list = []
+        self.cur = self.top = 0
+        self.prompt = None  # the text typed after `/`, while it is typed
+        self.flash = ""
+        start = None
+        if hit.match_offset is not None:
+            for i, m in enumerate(messages):
+                if m.offset == hit.match_offset:
+                    start = i if start is None else start
+                    if m.role in ("tool", "agent") and m.detail and hit.snippet_role == "tool":
+                        self.expanded.add(i)
+        self.layout()
+        if start is not None:
+            first = first_line_of(self.lines, start)
+            mine = [n for n in self.matches if n >= first and self.lines[n][0] == self.lines[first][0]]
+            self.top, self.cur = first, (mine[0] if mine else first)
+            self.scroll()
+
+    def layout(self, keep: Optional[int] = None) -> None:
+        """Render for the screen's width; `keep` is the message the cursor stays on."""
+        _, width = self.app.size()
+        if keep is None and self.lines:
+            keep = self.lines[min(self.cur, len(self.lines) - 1)][0]
+        self.width = width
+        self.lines = render(self.messages, max(width - 2, 1), self.expanded, self.thinking, self.terms, self.app.lang)
+        self.matches = match_lines(self.lines, self.terms)
+        if keep is not None:
+            self.cur = first_line_of(self.lines, keep)
+            for n, (i, kind, _) in enumerate(self.lines):
+                if i == keep and kind == "tool":
+                    self.cur = n
+                    break
+        self.cur = min(self.cur, max(len(self.lines) - 1, 0))
+        self.scroll()
+
+    def body_height(self) -> int:
+        height, _ = self.app.size()
+        return max(height - 2, 1)
+
+    def scroll(self) -> None:
+        room = self.body_height()
+        if self.cur < self.top:
+            self.top = self.cur
+        if self.cur >= self.top + room:
+            self.top = self.cur - room + 1
+        self.top = max(min(self.top, max(len(self.lines) - room, 0)), 0)
+
+    def draw(self, refresh: bool = True) -> None:
+        app, c = self.app, self.app.c
+        app.scr.erase()
+        height, width = app.size()
+        meta = self.hit.meta
+        right = ""
+        if self.matches:
+            at = sum(1 for n in self.matches if n <= self.cur)
+            right = app.t("ui_match", n=at, total=len(self.matches))
+        right = clip(right, max(width // 3, 0), app.enc)
+        title = meta.get("title") if isinstance(meta.get("title"), str) and meta.get("title") else app.t("untitled")
+        app.put(0, 0, " " + title, width - cell_width(right) - 1, c.A_REVERSE, fill=True)
+        app.put(0, width - cell_width(right) - 1, right + " ", cell_width(right) + 1, c.A_REVERSE)
+        for k, (i, kind, text) in enumerate(self.lines[self.top:self.top + self.body_height()]):
+            n, y = self.top + k, k + 1
+            if y >= height - 1:
+                break
+            attr = {"head": app.attr["head"], "tool": app.attr["tool"]}.get(kind, 0)
+            app.put(y, 0, "> " if n == self.cur else "  ", 2, c.A_BOLD)
+            app.put_marked(y, 2, text, width - 2, attr)
+        if height >= 3:
+            if self.prompt is not None:
+                app.put(height - 1, 0, "/ " + tail_fit(self.prompt, width - 3, app.enc), width, c.A_BOLD, fill=True)
+            elif self.flash:
+                app.put(height - 1, 0, self.flash, width, app.attr["note"], fill=True)
+            else:
+                app.put(height - 1, 0, "  ".join(app.t(KEYS[a]) for a in VIEW_FOOTER), width, c.A_REVERSE, fill=True)
+        if refresh:
+            app.scr.refresh()
+
+    def run(self):
+        dirty = True
+        while True:
+            dirty = self.app.poll() or dirty
+            if self.width != self.app.size()[1]:
+                self.layout()
+                dirty = True
+            if dirty:
+                self.draw()
+                dirty = False
+            key = self.app.read_key()
+            if key is None:
+                continue
+            dirty = True
+            self.flash = ""
+            if self.prompt is not None:
+                self.on_prompt(key)
+                continue
+            if key in ("q", "esc", "f10"):
+                return None
+            if key in ("f5", "r"):
+                plan = self.app.resume(self.hit, self.draw)
+                if plan is not None:
+                    return plan
+                continue
+            self.on_key(key)
+
+    def on_prompt(self, key: str) -> None:
+        if key == "esc":
+            self.prompt = None
+        elif key == "enter":
+            text, self.prompt = self.prompt, None
+            self.terms = [token for token, _ in tokenize(text) if token.strip()]
+            self.layout()
+            self.next_match(1, inclusive=True)
+        elif key == "backspace":
+            self.prompt = self.prompt[:-1]
+        elif key == "ctrl-u":
+            self.prompt = ""
+        elif len(key) == 1 and key.isprintable():
+            self.prompt += key
+        elif key == "resize":
+            self.layout()
+
+    def next_match(self, step: int, inclusive: bool = False) -> None:
+        if not self.matches:
+            self.flash = self.app.t("ui_no_terms" if not self.terms else "no_match")
+            return
+        if step > 0:
+            after = [n for n in self.matches if n > self.cur or (inclusive and n == self.cur)]
+            self.cur = after[0] if after else self.matches[0]
+        else:
+            before = [n for n in self.matches if n < self.cur]
+            self.cur = before[-1] if before else self.matches[-1]
+        self.scroll()
+
+    def on_key(self, key: str) -> None:
+        page = max(self.body_height() - 1, 1)
+        moves = {"up": -1, "k": -1, "down": 1, "j": 1, "pgup": -page, "pgdn": page, "home": -10 ** 9,
+                 "g": -10 ** 9, "end": 10 ** 9, "G": 10 ** 9}
+        if key in moves:
+            self.cur = min(max(self.cur + moves[key], 0), max(len(self.lines) - 1, 0))
+            self.scroll()
+        elif key == "n":
+            self.next_match(1)
+        elif key == "N":
+            self.next_match(-1)
+        elif key == "/":
+            self.prompt = ""
+        elif key == "t":
+            self.thinking = not self.thinking
+            self.layout()
+        elif key in ("enter", "f3") and self.lines:
+            i, kind, _ = self.lines[self.cur]
+            if kind in ("tool", "detail") and self.messages[i].detail:
+                self.expanded ^= {i}
+                self.layout(keep=i)
+        elif key == "resize":
+            self.layout()
+
+
+def run_ui(cdir: Path, lang: str, query: str = "") -> int:
+    """The two-panel browser. Without a terminal it says so and returns 2. A session chosen for resuming is run
+    only after curses has given the terminal back (`exec_resume` replaces this process); when that fails, the
+    command and the reason are printed and 1 is returned."""
+    lang = pick_lang(lang)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(_msg(lang, "ui_tty"), file=sys.stderr)
+        return 2
+    import curses  # only here: the commands that print never load it
+
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass  # an unknown LANG: the C locale, where clip() turns what it cannot draw into `?`
+    try:
+        here = os.getcwd()
+    except OSError:
+        here = None
+    index = Index(index_path(cdir))
+    job = IndexJob(cdir)
+    try:
+        job.start()
+        plan = curses.wrapper(App(curses, index, job, cdir, lang, query, here).run)
+    except curses.error as exc:
+        print(_msg(lang, "error").format(e=safe(str(exc))), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        job.cancel()
+        index.close()
+    if plan is None:
+        return 0
+    try:
+        exec_resume(plan)
+    except (OSError, ValueError) as exc:
+        print(plan.command or " ".join(plan.argv))
+        print(_msg(lang, "ui_resume_failed").format(e=safe(str(exc))), file=sys.stderr)
+        return 1
+    return 0  # not reached: exec_resume does not return
+
+
 # ---------------------------------------------------------------- command line
 
 
@@ -2351,12 +3257,15 @@ def main(argv):
         CLI_LANG = pick_lang(flag)
         dir_flag, args = take_option(args, "--claude-dir")
         cdir = claude_dir(dir_flag)
-        if args in ([], ["-h"], ["--help"], ["help"]):
+        if args in (["-h"], ["--help"], ["help"]):
             print(say("usage"))
             return 0
-        if args[0] in COMMANDS:
+        if args and args[0] in COMMANDS:
             return COMMANDS[args[0]](args[1:], cdir)
-        raise UsageError(say("bad_command", command=" ".join(args)))
+        query, rest = take_option(args, "--query")
+        if rest:
+            raise UsageError(say("bad_command", command=" ".join(safe(a[:ERROR_TOKEN_LIMIT]) for a in rest)))
+        return run_ui(cdir, CLI_LANG, query or "")
     except UsageError as exc:
         print(say("error", e=exc), file=sys.stderr)
         return 2

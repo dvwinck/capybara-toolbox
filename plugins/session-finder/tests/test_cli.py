@@ -3,6 +3,8 @@ import json
 import os
 import re
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -10,7 +12,7 @@ from helpers import (SCRIPT, SFCase, SID_1, SID_2, SID_3, assistant, folder_for,
                      write_session)
 
 # Every function that prints; later tasks add their cmd_* functions here.
-PRINTING = ("main", "cmd_search", "cmd_show", "cmd_index", "cmd_purge")
+PRINTING = ("main", "cmd_search", "cmd_show", "cmd_index", "cmd_purge", "run_ui")
 PT_WORDS = {"nao", "sessao", "sessoes", "janela", "janelas", "aba", "abas", "painel", "paineis", "registro", "uso",
             "erro", "nenhum", "nenhuma", "plano", "aberto", "fechado", "rodava", "salvo", "titulo", "diretorio", "tudo",
             "certo", "ainda", "esta", "sera", "retomada", "confira", "antes", "restaurar", "rode", "depois", "padrao",
@@ -39,7 +41,7 @@ class LanguageTablesTest(SFCase):
 
     def test_every_message_id_used_exists(self):
         text = SCRIPT.read_text(encoding="utf-8")
-        used = set(re.findall(r'say\("(\w+)"', text))
+        used = set(re.findall(r'(?:\bsay|\.t)\("(\w+)"', text))  # say() in the commands, App.t() in the browser
         self.assertEqual(used - set(self.sf.MSG["en"]), set())
 
 
@@ -430,3 +432,41 @@ class PurgeCommandTest(CommandCase):
         rc, out, err = self.run_cli("purge")  # nothing left: still fine
         self.assertEqual((rc, out.strip()), (0, self.sf.say("purged", count=0)))
         self.assertEqual(self.json_run("search", "deploy")[0], 0)  # and the next search rebuilds it
+
+
+class TerminalUITest(SFCase):
+    def test_importing_the_script_does_not_import_curses(self):
+        code = ("import importlib.util, sys\n"
+                "spec = importlib.util.spec_from_file_location('sf', sys.argv[1])\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "sys.modules['sf'] = mod\n"
+                "spec.loader.exec_module(mod)\n"
+                "print(sorted(m for m in ('curses', '_curses') if m in sys.modules))\n")
+        done = subprocess.run([sys.executable, "-I", "-c", code, str(SCRIPT)], capture_output=True, text=True,
+                              timeout=60, env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "[]"), done.stderr)
+
+    def test_every_key_label_exists_in_both_languages(self):
+        keys = self.sf.KEYS
+        self.assertTrue(keys)
+        for action, msg_id in keys.items():
+            for lang in self.sf.LANGS:
+                with self.subTest(action=action, lang=lang):
+                    self.assertIn(msg_id, self.sf.MSG[lang])
+        for footer in (self.sf.LIST_FOOTER, self.sf.VIEW_FOOTER):
+            self.assertLessEqual(set(footer), set(keys))
+
+    def test_without_a_terminal_the_browser_says_so_and_exits_2(self):
+        for argv in ([], ["--query", "deploy"], ["--lang", "pt-BR"]):
+            with self.subTest(argv=argv):
+                rc, out, err = self.run_cli(*argv)
+                self.assertEqual((rc, out), (2, ""))
+                self.assertEqual(err.count("\n"), 1)
+        self.assertIn(self.sf.MSG["pt-BR"]["ui_tty"], self.run_cli("--lang", "pt-BR")[2])
+        self.assertFalse(self.sf.index_path(self.cdir).exists())  # nothing was opened
+
+    def test_help_still_prints_the_usage_and_query_takes_no_command(self):
+        rc, out, _ = self.run_cli("--help")
+        self.assertEqual(rc, 0)
+        self.assertIn("--query", out)
+        self.assertEqual(self.run_cli("--query", "x", "bogus")[0], 2)

@@ -240,3 +240,31 @@ class DetailRowsTest(SFCase):
             for _, marker, msg_id in self.sf.MARKERS:
                 self.assertIn(msg_id, self.sf.MSG[lang])
                 self.assertTrue(marker)
+
+
+class MarkedPartsTest(SFCase):
+    def test_the_markers_become_parts_and_never_reach_clip(self):
+        sf = self.sf
+        text = "the " + sf.HL_ON + "cpi" + sf.HL_OFF + " returns"
+        self.assertEqual(sf.marked_parts(text, 80), [("the ", False), ("cpi", True), (" returns", False)])
+        joined = "".join(part for part, _ in sf.marked_parts(text, 80))
+        self.assertNotIn("\ufffd", joined)
+
+    def test_the_parts_fit_the_width_and_the_cut_one_ends_with_an_ellipsis(self):
+        sf = self.sf
+        text = "ab" + sf.HL_ON + "cdefgh" + sf.HL_OFF + "ij"
+        parts = sf.marked_parts(text, 5)
+        self.assertEqual(parts, [("ab", False), ("cd" + sf.ELLIPSIS, True)])
+        self.assertEqual(sum(sf.cell_width(p) for p, _ in parts), 5)
+        self.assertEqual(sf.marked_parts(text, 0), [])
+
+    def test_the_encoding_is_honoured_in_every_part(self):
+        sf = self.sf
+        parts = sf.marked_parts("a\u00e7" + sf.HL_ON + "\u00e3o" + sf.HL_OFF, 10, encoding="ascii")
+        self.assertEqual(parts, [("a?", False), ("?o", True)])
+
+    def test_tail_fit_keeps_the_end_of_a_long_line(self):
+        sf = self.sf
+        self.assertEqual(sf.tail_fit("abcdef", 4), "cdef")
+        self.assertEqual(sf.tail_fit("ab", 4), "ab")
+        self.assertEqual(sf.tail_fit("x\u00e7", 4, encoding="ascii"), "x?")
