@@ -69,7 +69,9 @@ MSG = {
         "untitled": "(untitled)",
         "bad_id": "a session id is 8 to 36 hexadecimal digits and dashes: {id}",
         "show_missing": "no session starts with {id}",
-        "show_ambiguous": "{id} matches {count} sessions:",
+        "show_ambiguous": "{id} matches {count} sessions; give one of these keys:",
+        "no": "no",
+        "running_unknown": "unknown",
         "index_done": "index: {added} added, {appended} appended, {rebuilt} rebuilt, {removed} removed, {history} from the history",
         "index_progress": "indexing: {done} of {total} files",
         "index_busy": "another session-finder is updating the index; try again in a moment",
@@ -123,7 +125,9 @@ MSG = {
         "untitled": "(sem titulo)",
         "bad_id": "um id de sessao tem de 8 a 36 digitos hexadecimais e tracos: {id}",
         "show_missing": "nenhuma sessao comeca com {id}",
-        "show_ambiguous": "{id} corresponde a {count} sessoes:",
+        "show_ambiguous": "{id} corresponde a {count} sessoes; informe uma destas chaves:",
+        "no": "nao",
+        "running_unknown": "desconhecido",
         "index_done": "indice: {added} novas, {appended} acrescidas, {rebuilt} refeitas, {removed} removidas, {history} do historico",
         "index_progress": "indexando: {done} de {total} arquivos",
         "index_busy": "outro session-finder esta atualizando o indice; tente de novo em instantes",
@@ -1447,6 +1451,7 @@ def resume_command(cwd: str, argv: list) -> str:
 # ---------------------------------------------------------------- command line
 
 
+MAX_LIMIT_DIGITS = 9  # a longer --limit is a usage error (a huge number is not a number of sessions)
 DEFAULT_LIMIT = 20  # sessions `search` returns unless --limit says otherwise
 PROGRESS_EVERY = 50  # `index` reports on stderr after this many files
 JSON_TEXT = 300  # characters of any string in the JSON output
@@ -1600,7 +1605,7 @@ def cmd_search(args, cdir) -> int:
     limit = DEFAULT_LIMIT
     if values["--limit"] is not None:
         text = values["--limit"]
-        if not (text.isascii() and text.isdigit() and int(text) > 0):
+        if not (text.isascii() and text.isdigit() and len(text) <= MAX_LIMIT_DIGITS and int(text) > 0):
             raise UsageError(say("bad_limit"))
         limit = int(text)
     order = values["--order"] or "time"
@@ -1644,22 +1649,28 @@ def show_value(name: str, value) -> str:
 
 
 def cmd_show(args, cdir) -> int:
-    """`show ID [--json]`: every non-empty field of one session. Exit 0, 1 when not found, 2 when ambiguous."""
+    """`show ID [--json]`: every non-empty field of one session; ID is a full UUID, a prefix of at least 8
+    characters or an exact key (`projects/<folder>/<id>.jsonl`, for an id found in two folders). Exit 0, 1 when
+    not found, 2 when ambiguous."""
     flags, _, rest = take_args(args, ("--json",))
     if len(rest) != 1:
         raise UsageError(say("bad_command", command="show " + " ".join(safe(a[:ERROR_TOKEN_LIMIT]) for a in rest)))
     needle = rest[0]
-    if not ID_RE.fullmatch(needle):
-        raise UsageError(say("bad_id", id=safe(needle[:ERROR_TOKEN_LIMIT])))
+    by_id = ID_RE.fullmatch(needle) is not None
     idx, _ = open_index(cdir)
     try:
-        found = [m for m in idx.sessions() if str(m.get("id")).lower().startswith(needle.lower())]
+        if by_id:
+            found = [m for m in idx.sessions() if str(m.get("id")).lower().startswith(needle.lower())]
+        else:
+            found = [m for m in [idx.session(needle)] if m]
     finally:
         idx.close()
+    if not by_id and not found:
+        raise UsageError(say("bad_id", id=safe(needle[:ERROR_TOKEN_LIMIT])))
     if len(found) > 1:
         print(say("show_ambiguous", id=needle, count=len(found)), file=sys.stderr)
         for meta in found:
-            print("  %s  %s" % (clean_text(str(meta.get("key")), 120), clean_text(meta.get("title") or "", 60)),
+            print("  %s  %s" % (clean_text(str(meta.get("key")), 500), clean_text(meta.get("title") or "", 60)),
                   file=sys.stderr)
         return 2
     running = running_sessions(cdir)
@@ -1674,12 +1685,11 @@ def cmd_show(args, cdir) -> int:
         print(json.dumps(envelope([dict(json_safe(meta), running=state)]), ensure_ascii=False))
         return 0
     rows = [(name, meta.get(name)) for name in SHOW_FIELDS if meta.get(name) not in (None, "", [], {}, False, 0)]
-    if state is not False:
-        rows.append(("running", True if state else None))
-    labels = {name: label(name) for name, _ in rows}
-    width = max(len(label) for label in labels.values())
-    for name, value in rows:
-        print("%-*s  %s" % (width, labels[name], say("yes") if name == "running" and value is None else show_value(name, value)))
+    rows = [(name, show_value(name, value)) for name, value in rows]
+    rows.append(("running", say("running_unknown" if state is None else "yes" if state else "no")))
+    width = max(len(label(name)) for name, _ in rows)
+    for name, text in rows:
+        print("%-*s  %s" % (width, label(name), text))
     return 0
 
 

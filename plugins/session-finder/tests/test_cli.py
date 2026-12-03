@@ -167,7 +167,7 @@ class SearchCommandTest(CommandCase):
         self.deploy("web", SID_2, text="deploy the web app")
         self.assertEqual(len(self.json_run("search", "deploy", "--limit", "1")[1]["sessions"]), 1)
         self.assertEqual(len(self.json_run("search", "deploy", "--limit=5", "--order", "relevance")[1]["sessions"]), 2)
-        for argv in (["--limit", "0"], ["--limit", "x"], ["--limit", "-3"], ["--limit", "1.5"], ["--order", "size"]):
+        for argv in (["--limit", "0"], ["--limit", "9" * 5000], ["--limit", "1" + "0" * 9], ["--limit", "x"], ["--limit", "-3"], ["--limit", "1.5"], ["--order", "size"]):
             with self.subTest(argv=argv):
                 rc, out, err = self.run_cli("search", "deploy", *argv)
                 self.assertEqual((rc, out), (2, ""))
@@ -295,6 +295,40 @@ class ShowCommandTest(CommandCase):
         rc, out, err = self.run_cli("show", "cccccccc")
         self.assertEqual((rc, out), (1, ""))
         self.assertIn("cccccccc", err)
+
+    def test_running_is_yes_no_or_unknown(self):
+        sid = "bbbbbbbb-3333-4333-8333-333333333333"
+        line = lambda out: [l for l in out.splitlines() if l.startswith(self.sf.MSG["en"]["f_running"])][0]
+        info = self.sf.RunInfo(1, "/x", None, "interactive")
+        for state, want, as_json in ((info, "yes", True), (None, "unknown", None), ("absent", "no", False)):
+            with self.subTest(want=want):
+                running = {} if state == "absent" else {sid: state}
+                with mock.patch.object(self.sf, "running_sessions", return_value=running):
+                    rc, out, _ = self.run_cli("show", "bbbbbbbb")
+                    body = self.json_run("show", "bbbbbbbb")[1]
+                self.assertEqual(rc, 0)
+                self.assertEqual(line(out).split(None, 1)[1].strip(), want)
+                self.assertIs(body["sessions"][0]["running"], as_json)
+        with mock.patch.object(self.sf, "running_sessions", return_value={sid: None}):
+            out = self.run_cli("show", "bbbbbbbb", "--lang", "pt-BR")[1]
+        self.assertIn(self.sf.MSG["pt-BR"]["running_unknown"], out)
+
+    def test_a_session_in_two_folders_is_told_apart_by_its_key(self):
+        sid = "dddddddd-5555-4555-8555-555555555555"
+        for name in ("one", "two"):
+            self.make(name, sid, lambda cwd: [user("fork of the deploy", ts="2026-11-26T17:02:00.000Z", cwd=cwd)])
+        rc, out, err = self.run_cli("show", sid)
+        self.assertEqual((rc, out), (2, ""))
+        keys = [l.split()[0] for l in err.splitlines()[1:]]
+        self.assertEqual(len(keys), 2)
+        for key in keys:
+            self.assertTrue(key.startswith("projects/") and key.endswith("/%s.jsonl" % sid), key)
+        for key in keys:
+            rc, out, err = self.run_cli("show", key)
+            self.assertEqual((rc, err), (0, ""))
+            self.assertIn(key, out)
+        self.assertEqual(self.json_run("show", keys[0])[1]["sessions"][0]["key"], keys[0])
+        self.assertEqual(self.run_cli("show", "projects/nope/x.jsonl")[0], 2)  # not a key and not an id
 
     def test_a_short_or_malformed_id_is_a_usage_error(self):
         for arg in ("bbbbbbb", "zzzzzzzz", "bbbbbbbb; rm"):
