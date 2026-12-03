@@ -26,6 +26,7 @@ import math
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import stat
 import subprocess
@@ -110,6 +111,32 @@ MSG = {
         "view_you": "You",
         "view_claude": "Claude",
         "view_thinking": "thinking",
+        "wd0": "Mon",
+        "wd1": "Tue",
+        "wd2": "Wed",
+        "wd3": "Thu",
+        "wd4": "Fri",
+        "wd5": "Sat",
+        "wd6": "Sun",
+        "no_date": "no date",
+        "mk_running": "running now",
+        "mk_sdk": "started by the SDK",
+        "mk_continued": "continued in another session",
+        "mk_gone": "directory gone",
+        "mk_history": "known only from the prompt history",
+        "d_active": "Period",
+        "d_other_cwds": "Other directories",
+        "d_gone": "gone",
+        "d_running": "pid {pid}, {kind}, in {cwd}{since}",
+        "d_since": ", since {when}",
+        "ts_custom": "named by you",
+        "ts_agent": "agent name",
+        "ts_ai": "generated title",
+        "ts_prompt": "first prompt",
+        "r_home_gone": "the directory of this session no longer exists",
+        "r_history_only": "this session is known only from the prompt history and cannot be resumed",
+        "r_no_claude": "the claude command was not found",
+        "r_running": "this session is open now",
     },
     "pt-BR": {
         "usage": "uso: session-finder [--lang en|pt-BR] [--claude-dir DIR] COMANDO\n"
@@ -169,6 +196,32 @@ MSG = {
         "view_you": "Voce",
         "view_claude": "Claude",
         "view_thinking": "pensando",
+        "wd0": "seg",
+        "wd1": "ter",
+        "wd2": "qua",
+        "wd3": "qui",
+        "wd4": "sex",
+        "wd5": "sab",
+        "wd6": "dom",
+        "no_date": "sem data",
+        "mk_running": "ativa agora",
+        "mk_sdk": "iniciada pelo SDK",
+        "mk_continued": "continuada em outra sessao",
+        "mk_gone": "diretorio removido",
+        "mk_history": "conhecida so pelo historico de prompts",
+        "d_active": "Periodo",
+        "d_other_cwds": "Outros diretorios",
+        "d_gone": "nao existe mais",
+        "d_running": "pid {pid}, {kind}, em {cwd}{since}",
+        "d_since": ", desde {when}",
+        "ts_custom": "nome dado por voce",
+        "ts_agent": "nome do agente",
+        "ts_ai": "titulo gerado",
+        "ts_prompt": "primeiro prompt",
+        "r_home_gone": "o diretorio desta sessao nao existe mais",
+        "r_history_only": "esta sessao so existe no historico de prompts e nao pode ser retomada",
+        "r_no_claude": "o comando claude nao foi encontrado",
+        "r_running": "esta sessao esta aberta agora",
     },
 }
 
@@ -1674,14 +1727,320 @@ def first_line_of(lines: list, message_index: int) -> int:
     return max(len(lines) - 1, 0)
 
 
+# ---------------------------------------------------------------- presentation
+
+MAX_SNIPPET_ROW = 300  # characters of a snippet row (the markers do not count)
+MAX_DETAIL_VALUE = 600  # characters of one value in the detail panel
+NO_TIME = "--:--"
+MARKERS = (("running", "●", "mk_running"), ("sdk", "sdk", "mk_sdk"), ("continued", "↪", "mk_continued"),
+           ("gone", "✝", "mk_gone"), ("history", "⌫", "mk_history"))  # (name, what a row shows, its MSG legend id)
+_MARKER = {name: shown for name, shown, _ in MARKERS}
+_SPACES = str.maketrans({"\n": " ", "\r": " ", "\t": " ", "\v": " ", "\f": " "})
+
+
+def cell_width(text: str) -> int:
+    """Terminal cells `text` takes: a wide or full-width East Asian letter 2, a combining or format mark 0."""
+    total = 0
+    for ch in text:
+        if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+            continue
+        total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return total
+
+
+def _drawable(text: str, encoding: str) -> str:
+    """`text` with every character `encoding` cannot encode replaced by `?`."""
+    try:
+        text.encode(encoding)
+        return text
+    except (UnicodeEncodeError, LookupError):
+        pass
+    out = []
+    for ch in text:
+        try:
+            ch.encode(encoding)
+            out.append(ch)
+        except (UnicodeEncodeError, LookupError):
+            out.append("?")
+    return "".join(out)
+
+
+def clip(text: str, width: int, encoding: str = "utf-8") -> str:
+    """`text` as one safe line of at most `width` cells, cut with an ellipsis; a character `encoding` cannot
+    draw becomes `?` (the ellipsis becomes `.`), and a wide letter is never split."""
+    if width <= 0:
+        return ""
+    text = _drawable(safe(text).translate(_SPACES), encoding)
+    if cell_width(text) <= width:
+        return text
+    ellipsis = ELLIPSIS if _drawable(ELLIPSIS, encoding) == ELLIPSIS else "."
+    used, out = 0, []
+    for ch in text:
+        step = cell_width(ch)
+        if used + step > width - 1:
+            break
+        used += step
+        out.append(ch)
+    return "".join(out) + ellipsis
+
+
+Row = tuple  # (kind "day" | "session" | "snippet", index of the hit or -1, text)
+
+
+def _marked_line(text: str, limit: int) -> str:
+    """A snippet as one safe line that keeps HL_ON and HL_OFF: at most `limit` characters besides them
+    (the ellipsis that says it was cut included), and a match left open by the cut is closed."""
+    pieces = re.split("([%s%s])" % (HL_ON, HL_OFF), text)
+    plain = [p if p in (HL_ON, HL_OFF) else safe(p).translate(_SPACES) for p in pieces]
+    visible = sum(len(p) for p in plain if p not in (HL_ON, HL_OFF))
+    room = limit if visible <= limit else limit - 1
+    out, shown, open_, space = [], 0, False, True
+    for part in plain:
+        if part in (HL_ON, HL_OFF):
+            if (part == HL_ON) != open_:  # a marker that does not alternate is dropped
+                out.append(part)
+                open_ = part == HL_ON
+            continue
+        for ch in part:
+            if ch == " " and space:
+                continue
+            if shown >= room:
+                break
+            out.append(ch)
+            shown += 1
+            space = ch == " "
+    if visible > limit:
+        out.append(ELLIPSIS)
+    if open_:
+        out.append(HL_OFF)
+    return re.sub(" +(%s?)$" % HL_OFF, r"\1", "".join(out))
+
+
+def _msg(lang: str, msg_id: str) -> str:
+    return MSG.get(lang, MSG[DEFAULT_LANG])[msg_id]
+
+
+def _when(ts, now: datetime) -> Optional[datetime]:
+    """The moment `ts` in the zone of `now` (the local zone when `now` has none), or None when it is not a time."""
+    try:
+        return datetime.fromtimestamp(ts, now.tzinfo)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _stamp(ts, now: datetime) -> str:
+    moment = _when(ts, now)
+    return moment.strftime("%Y-%m-%d %H:%M") if moment else "-"
+
+
+def list_rows(hits: list, running: dict, now: datetime, lang: str, isdir=os.path.isdir) -> list:
+    """The rows of the left list. `hits` arrive in the order the search gave them; a `day` row (weekday and
+    `dd/mm`, from MSG) comes whenever the local date changes. A hit sits on the day of the message that
+    matched (`match_ts`), else of its last activity; one with neither goes last, under a "no date" row. A
+    `session` row is `HH:MM  repo  title  markers`; a `snippet` row follows it when the hit has one and keeps
+    HL_ON and HL_OFF. Everything shown has passed safe()."""
+    dated, undated = [], []
+    for n, hit in enumerate(hits):
+        meta = hit.meta
+        moment = _when(hit.match_ts if hit.match_ts is not None else meta.get("last_ts"), now)
+        (undated if moment is None else dated).append((n, hit, moment))
+    rows: list = []
+    day, no_date_said = None, False
+    for n, hit, moment in dated + undated:
+        if moment is not None and moment.date() != day:
+            day = moment.date()
+            rows.append(("day", -1, "%s %02d/%02d" % (_msg(lang, "wd%d" % moment.weekday()), day.day, day.month)))
+        elif moment is None and not no_date_said:
+            no_date_said = True
+            rows.append(("day", -1, _msg(lang, "no_date")))
+        rows.append(("session", n, _session_text(hit, moment, running, lang, isdir)))
+        if hit.snippet:
+            line = _marked_line(hit.snippet, MAX_SNIPPET_ROW)
+            if line.replace(HL_ON, "").replace(HL_OFF, ""):
+                rows.append(("snippet", n, line))
+    return rows
+
+
+def _session_text(hit: Hit, moment: Optional[datetime], running: dict, lang: str, isdir) -> str:
+    meta = hit.meta
+    home = meta.get("home") if isinstance(meta.get("home"), str) else None
+    repo = os.path.basename(home.rstrip("/")) if home else ""
+    repo = repo or (meta.get("folder") if isinstance(meta.get("folder"), str) else "") or "-"
+    title = meta.get("title") if isinstance(meta.get("title"), str) else ""
+    shown = []
+    if running.get(str(meta.get("id")).lower()) is not None:
+        shown.append("running")
+    if str(meta.get("entrypoint") or "").startswith("sdk-"):
+        shown.append("sdk")
+    if meta.get("continued_in"):
+        shown.append("continued")
+    if meta.get("history_only"):
+        shown.append("history")
+    elif not home or not isdir(home):
+        shown.append("gone")
+    parts = [moment.strftime("%H:%M") if moment else NO_TIME, clean_text(repo, 40),
+             clean_text(title, 200) or _msg(lang, "untitled")]
+    parts += [" ".join(_MARKER[name] for name in shown)] if shown else []
+    return "  ".join(parts)
+
+
+def _duration(seconds: float) -> str:
+    minutes = max(int(seconds // 60), 0)
+    if minutes >= 1440:
+        return "%dd %dh" % (minutes // 1440, minutes % 1440 // 60)
+    if minutes >= 60:
+        return "%dh %02dm" % (minutes // 60, minutes % 60)
+    return "%dm" % minutes
+
+
+def detail_rows(meta: dict, run, now: datetime, lang: str, isdir=os.path.isdir) -> list:
+    """The right panel: (label, value) for every non-empty field of the meta, in the order a person asks
+    about it. `run` is the session's RunInfo when it is open now, else None. Every string has passed safe()
+    (a working directory and an artifact URL are raw in the meta), and a long value is cut."""
+    rows: list = []
+
+    def one(value, limit=MAX_DETAIL_VALUE):
+        return clean_text(str(value), limit)
+
+    def add(field, value):
+        if value not in (None, "", [], {}, 0):
+            rows.append((_msg(lang, field), value))
+
+    def text_of(name):
+        value = meta.get(name)
+        return one(value) if isinstance(value, str) else ""
+
+    def items(name):
+        value = meta.get(name)
+        return [x for x in value if isinstance(x, str) and x] if isinstance(value, list) else []
+
+    source = meta.get("title_source")
+    title = text_of("title") or _msg(lang, "untitled")
+    add("f_title", "%s (%s)" % (title, _msg(lang, "ts_" + source)) if source in ("custom", "agent", "ai", "prompt")
+        else title)
+    add("f_id", text_of("id"))
+    add("f_inner_ids", one(", ".join(items("inner_ids"))))
+    if run is not None:
+        since = _msg(lang, "d_since").format(when=_stamp(run.started, now)) if run.started is not None else ""
+        add("f_running", _msg(lang, "d_running").format(pid=one(run.pid, 20), kind=one(run.kind, 30) or "-",
+                                                        cwd=one(run.cwd, 300), since=since))
+    home = meta.get("home") if isinstance(meta.get("home"), str) and meta.get("home") else None
+    if home:
+        gone = " (%s)" % _msg(lang, "d_gone") if not isdir(home) else ""
+        add("f_home", one(home, 300) + gone)
+    add("d_other_cwds", one(", ".join(c for c in items("cwds") if c != home), 1000))
+    add("f_branch", text_of("branch"))
+    branches = items("branches")
+    add("f_branches", one(", ".join(branches)) if len(branches) > 1 else "")
+    first, last = meta.get("first_ts"), meta.get("last_ts")
+    if first is not None and last is not None:
+        add("d_active", "%s -> %s (%s)" % (_stamp(first, now), _stamp(last, now), _duration(last - first)))
+    elif first is not None or last is not None:
+        add("d_active", _stamp(first if first is not None else last, now))
+    for name in ("prompts", "replies", "subagents"):
+        add("f_" + name, one(meta.get(name) or ""))
+    add("f_version", text_of("version"))
+    add("f_entrypoint", text_of("entrypoint"))
+    add("f_permission_mode", text_of("permission_mode"))
+    if isinstance(meta.get("cost"), dict):
+        add("f_cost", one(show_value("cost", meta["cost"])))
+    add("f_files", str(len(items("files"))) if items("files") else "")
+    add("f_prs", one(", ".join(items("prs"))))
+    arts = [a for a in (meta.get("artifacts") or []) if isinstance(a, dict)]
+    add("f_artifacts", one("; ".join(" ".join(str(a.get(k) or "") for k in ("title", "url")).strip() for a in arts),
+                           1000))
+    add("f_continued_in", text_of("continued_in"))
+    add("f_tools", one(", ".join(items("tools"))))
+    add("f_first_prompt", text_of("first_prompt"))
+    add("f_last_prompt", text_of("last_prompt"))
+    return rows
+
+
 # ---------------------------------------------------------------- resume
 
 MAX_COMMAND = 300  # characters; a longer resume command is not offered
+CLIPBOARD = (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"])  # tried in this order
+
+
+@dataclass
+class ResumePlan:
+    """What resuming a session would do. `status` is "ok", "running" (it is open now: `run` says where),
+    "home_gone" (no directory to resume from), "history_only" or "no_claude"; `argv` and `cwd` are only a plan
+    to run when the status is "ok" or "running", and `command` is the same thing as one shell line."""
+    status: str
+    argv: list
+    cwd: Optional[str]
+    command: str
+    run: Optional[RunInfo]
 
 
 def resume_command(cwd: str, argv: list) -> str:
     """The shell line that resumes a session: `cd` into its directory, then run `argv`, every part quoted."""
     return "cd -- " + shlex.quote(cwd) + " && " + " ".join(map(shlex.quote, argv))
+
+
+def usable_dir(path, isdir=os.path.isdir) -> bool:
+    """A directory it is safe to `cd` into and to show: an absolute path with no control or bidirectional
+    character (safe() would change it) and no newline or tab, which exists once links are followed."""
+    if not isinstance(path, str) or not path or not os.path.isabs(path):
+        return False
+    return safe(path) == path and "\n" not in path and "\t" not in path and isdir(os.path.realpath(path))
+
+
+def resumable_home(meta: dict, isdir=os.path.isdir) -> Optional[str]:
+    """The directory to resume the session from, or None: a transcript session (not history-only) with a UUID
+    id and a usable home directory."""
+    home, sid = meta.get("home"), meta.get("id")
+    if meta.get("history_only") or not isinstance(sid, str) or not UUID_RE.fullmatch(sid):
+        return None
+    return home if usable_dir(home, isdir) else None
+
+
+def plan_resume(meta: dict, running: dict, fork: bool = False, here: Optional[str] = None, which=shutil.which,
+                isdir=os.path.isdir) -> ResumePlan:
+    """How to resume a session. Checked in this order: history only, then `claude` missing, then a home
+    directory that is not usable (`home_gone`, unless `here` is a usable directory: then it is used), then
+    open now (`running`, unless `fork`, which starts a new session from it). Raises ValueError for an id that
+    is not a UUID, because the id ends up in a command."""
+    sid = meta.get("id")
+    if meta.get("history_only"):
+        return ResumePlan("history_only", [], None, "", None)
+    if not isinstance(sid, str) or not UUID_RE.fullmatch(sid):
+        raise ValueError("not a session id")
+    argv = ["claude", "--resume", sid] + (["--fork-session"] if fork else [])
+    if which("claude") is None:
+        return ResumePlan("no_claude", argv, None, "", None)
+    cwd = resumable_home(meta, isdir)
+    if cwd is None:
+        cwd = here if usable_dir(here, isdir) else None
+    if cwd is None:
+        return ResumePlan("home_gone", argv, None, "", None)
+    run = (running or {}).get(sid.lower())
+    run = run if isinstance(run, RunInfo) else None
+    status = "running" if run is not None and not fork else "ok"
+    return ResumePlan(status, argv, cwd, resume_command(cwd, argv), run)
+
+
+def exec_resume(plan: ResumePlan, chdir=None, execvp=None) -> None:
+    """Replace this process by `claude`, from the plan's directory. Only a plan that is "ok" or "running" can
+    be run (ValueError otherwise); nothing is run when the directory cannot be entered. Does not return."""
+    if plan.status not in ("ok", "running") or not plan.cwd or not plan.argv:
+        raise ValueError("this plan cannot be run: " + plan.status)
+    (chdir or os.chdir)(plan.cwd)
+    (execvp or os.execvp)(plan.argv[0], plan.argv)
+
+
+def copy_text(text: str, which=shutil.which, run=subprocess.run) -> bool:
+    """Put `text` on the clipboard with the first tool of CLIPBOARD found; False when there is none or it fails."""
+    for argv in CLIPBOARD:
+        if which(argv[0]) is not None:
+            try:
+                done = run(argv, input=text.encode("utf-8", "replace"), stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                return False
+            return done.returncode == 0
+    return False
 
 
 # ---------------------------------------------------------------- command line
@@ -1774,19 +2133,6 @@ def running_state(running: dict, sid) -> Optional[bool]:
     return None if running[key] is None else True
 
 
-def resumable_home(meta: dict) -> Optional[str]:
-    """The directory to resume the session from, or None: a transcript session (not history-only) with a UUID
-    id and an absolute, existing home directory without control or bidirectional characters."""
-    home, sid = meta.get("home"), meta.get("id")
-    if meta.get("history_only") or not isinstance(sid, str) or not UUID_RE.fullmatch(sid):
-        return None
-    if not isinstance(home, str) or not home or not os.path.isabs(home):
-        return None
-    if safe(home) != home or "\n" in home or "\t" in home or not os.path.isdir(os.path.realpath(home)):
-        return None
-    return home
-
-
 def envelope(items: list) -> dict:
     """The JSON a model may be handed: marked as untrusted data, with the version it was checked against."""
     return {"schema": 1, "untrusted": True, "tested_claude": TESTED_CLAUDE, "sessions": items}
@@ -1807,8 +2153,11 @@ def hit_json(hit: Hit, running: dict) -> dict:
     snippet = None
     if hit.snippet_role != "tool" and hit.snippet:
         snippet = one(unmarked(hit.snippet), JSON_SNIPPET) or None
-    home = resumable_home(meta)
-    resume = resume_command(home, ["claude", "--resume", meta["id"]]) if home else None
+    try:  # the command is text for another shell, so a missing `claude` here does not withhold it
+        plan = plan_resume(meta, running, which=lambda name: name)
+    except ValueError:  # an id that is not a UUID
+        plan = None
+    resume = plan.command if plan is not None and plan.status in ("ok", "running") else None
     return {"id": one(meta.get("id")), "key": one(meta.get("key")), "title": one(meta.get("title")),
             "home": one(meta.get("home")), "branch": one(meta.get("branch")),
             "last_activity": utc_stamp(meta.get("last_ts")), "running": running_state(running, meta.get("id")),
