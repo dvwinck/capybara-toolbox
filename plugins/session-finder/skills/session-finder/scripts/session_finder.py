@@ -30,6 +30,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import textwrap
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -106,6 +107,9 @@ MSG = {
         "f_stub": "Stub",
         "f_history_only": "History only",
         "f_running": "Running",
+        "view_you": "You",
+        "view_claude": "Claude",
+        "view_thinking": "thinking",
     },
     "pt-BR": {
         "usage": "uso: session-finder [--lang en|pt-BR] [--claude-dir DIR] COMANDO\n"
@@ -162,6 +166,9 @@ MSG = {
         "f_stub": "Vazia",
         "f_history_only": "So historico",
         "f_running": "Ativa",
+        "view_you": "Voce",
+        "view_claude": "Claude",
+        "view_thinking": "pensando",
     },
 }
 
@@ -1436,6 +1443,234 @@ def running_sessions(cdir: Path, ps=ps_lstart, alive=pid_alive) -> dict:
             elif " ".join(began.split()) == " ".join(entry["proc"].split()):
                 note(entry["id"], RunInfo(entry["pid"], entry["cwd"], entry["started"], entry["kind"]))
     return found
+
+
+# ---------------------------------------------------------------- viewer
+
+MAX_MESSAGE = 20000  # characters kept of a message's text, so that a pasted log cannot make render wrap millions of lines
+MAX_DETAIL = 4000  # characters kept of a tool call's detail (its input, then its result)
+TOOL_MARK, TOOL_OPEN = "▸", "▾"  # a tool line collapsed, and expanded (its detail follows)
+DETAIL_INDENT = "  "
+MIN_WIDTH = 10  # render never wraps narrower than this
+
+
+@dataclass
+class Message:
+    """One thing said in a conversation. `role` is "user" (a prompt), "claude" (a text block), "thinking", "tool"
+    (a call: `text` is `▸ name: summary`, `detail` its input and its result) or "agent" (a subagent call).
+    `offset` is the record's line offset in the transcript, the value the index keeps in `messages.offset`."""
+    offset: int
+    role: str
+    ts: Optional[float]
+    text: str
+    detail: str = ""
+
+
+def _cap(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit - 1] + ELLIPSIS
+
+
+def _screen(text: str) -> str:
+    """Text for the screen: line ends as \\n, then safe()."""
+    return safe(text.replace("\r\n", "\n"))
+
+
+def _body(text) -> str:
+    return _screen(_cap(text, MAX_MESSAGE)) if isinstance(text, str) else ""
+
+
+def _result_text(block: dict) -> str:
+    """The text of a tool_result block: its content as a string, or the text blocks of a list."""
+    content = block.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b["text"] for b in content
+                         if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
+    return ""
+
+
+def _tool_message(offset: int, ts, block: dict) -> Message:
+    agent = block["name"] in SUBAGENT_TOOLS
+    line = tool_line(dict(block, name="Agent") if agent else block)  # the summary rule of the index
+    try:
+        detail = json.dumps(block.get("input"), indent=2, ensure_ascii=False)
+    except (ValueError, TypeError, RecursionError):
+        detail = ""
+    return Message(offset, "agent" if agent else "tool", ts, "%s %s" % (TOOL_MARK, clean_text(line, TOOL_SUMMARY + 60)),
+                   safe(_cap(detail, MAX_DETAIL)))
+
+
+def load_messages(path: Path) -> list:
+    """The conversation of a transcript, in order: a Message per real prompt, per text block and per thinking
+    block of the main chain, and per tool call, with the call's result (which may come many records later)
+    joined to its detail. Streamed with iter_records, so a large transcript is never held as one string; a file
+    that cannot be read gives what was read so far."""
+    messages, calls = [], {}
+    try:
+        for offset, _, record in iter_records(path):
+            if record.get("isMeta") or record.get("isSidechain"):
+                continue
+            ts = parse_ts(record.get("timestamp"))
+            kind = record.get("type")
+            if kind == "user":
+                text = prompt_text(record)
+                if text is not None:
+                    messages.append(Message(offset, "user", ts, _body(text)))
+                for block in content_blocks(record):
+                    call = calls.pop(block.get("tool_use_id"), None) if block.get("type") == "tool_result" else None
+                    if call is not None:
+                        both = (call.detail + "\n\n" if call.detail else "") + _result_text(block)
+                        call.detail = safe(_cap(both, MAX_DETAIL))
+            elif kind == "assistant":
+                for block in content_blocks(record):
+                    btype = block.get("type")
+                    if btype == "text" and isinstance(block.get("text"), str) and block["text"].strip():
+                        messages.append(Message(offset, "claude", ts, _body(block["text"].strip())))
+                    elif btype == "thinking" and isinstance(block.get("thinking"), str) and block["thinking"].strip():
+                        messages.append(Message(offset, "thinking", ts, _body(block["thinking"].strip())))
+                    elif btype == "tool_use" and _text(block.get("name")):
+                        call = _tool_message(offset, ts, block)
+                        messages.append(call)
+                        if isinstance(block.get("id"), str):
+                            calls[block["id"]] = call
+    except OSError:
+        pass
+    return messages
+
+
+Line = tuple  # (message index, kind "head" | "text" | "tool" | "detail" | "blank", text)
+
+
+def head_time(ts) -> str:
+    """`dd/mm HH:MM` in the local zone, or "" for a message without a time."""
+    try:
+        return datetime.fromtimestamp(ts).strftime("%d/%m %H:%M")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def _origins(text: str) -> list:
+    """For each character of fold(text), the index in `text` of the character it came from, so that a match in the
+    folded text can be marked on the original letters (a fold may drop characters)."""
+    sizes, origin = {}, []
+    for k, ch in enumerate(text):
+        size = sizes.get(ch)
+        if size is None:
+            size = sizes[ch] = len(fold(ch))
+        origin.extend([k] * size)
+    return origin
+
+
+def highlight(text: str, terms: list) -> str:
+    """`text` with HL_ON and HL_OFF around every occurrence of a term, compared as search does (accents and case
+    ignored); occurrences that overlap or touch become one mark. `terms` are already folded."""
+    if not terms or not text:
+        return text
+    folded = fold(text)
+    if not any(term in folded for term in terms):
+        return text
+    origin = None if text.isascii() else _origins(text)
+    spans = []
+    for term in terms:
+        start = folded.find(term)
+        while start >= 0:
+            end = start + len(term)
+            if origin is None:
+                spans.append((start, end))
+            else:
+                last = origin[end - 1] + 1
+                while last < len(text) and unicodedata.combining(text[last]):
+                    last += 1  # the accent of the last letter belongs to the mark
+                spans.append((origin[start], last))
+            start = folded.find(term, end)
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    out, pos = [], 0
+    for start, end in merged:
+        out.append(text[pos:start] + HL_ON + text[start:end] + HL_OFF)
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _folded_terms(terms) -> list:
+    return [f for f in (fold(t) for t in terms or ()) if f]
+
+
+def _wrapped(text: str, width: int, first: str = "", rest: str = "") -> list:
+    """`text` as physical lines no wider than `width`: each of its lines wrapped on its own, blank lines kept."""
+    out = []
+    for n, line in enumerate(text.split("\n")):
+        pieces = textwrap.wrap(line, width=max(width, MIN_WIDTH), initial_indent=first if n == 0 else rest,
+                               subsequent_indent=rest, break_on_hyphens=False, replace_whitespace=False)
+        out.extend(pieces or [""])
+    return out
+
+
+def render(messages: list, width: int, expanded: set, show_thinking: bool, terms: list, lang: str) -> list:
+    """The conversation as Lines. A head line (who, and when) opens each run of user or Claude messages; tool
+    calls and thinking count as Claude's, so a call that comes first has its head too. Text is wrapped to
+    `width`, a tool is one line (open, with its detail beneath, when its index is in `expanded`), thinking is
+    shown only with `show_thinking`. Terms are marked with HL_ON and HL_OFF where they occur."""
+    names = MSG[pick_lang(lang)]
+    folded = _folded_terms(terms)
+    lines, group = [], None
+    for i, m in enumerate(messages):
+        if m.role == "thinking" and not show_thinking:
+            continue
+        who = "user" if m.role == "user" else "claude"
+        if who != group:
+            if lines:
+                lines.append((i, "blank", ""))
+            when = head_time(m.ts)
+            lines.append((i, "head", names["view_you" if who == "user" else "view_claude"] + ("  " + when if when else "")))
+            group = who
+        elif m.role in ("user", "claude", "thinking"):
+            lines.append((i, "blank", ""))
+        if m.role in ("tool", "agent"):
+            text = _screen(m.text)
+            if m.detail and i in expanded and text.startswith(TOOL_MARK):
+                text = TOOL_OPEN + text[len(TOOL_MARK):]
+            lines.append((i, "tool", highlight(text, folded)))
+            if m.detail and i in expanded:
+                for piece in _wrapped(_screen(m.detail), width, DETAIL_INDENT, DETAIL_INDENT):
+                    lines.append((i, "detail", highlight(piece, folded)))
+        elif m.role == "thinking":
+            for piece in _wrapped(_screen(m.text), width, names["view_thinking"] + ": ", DETAIL_INDENT):
+                lines.append((i, "text", highlight(piece, folded)))
+        else:
+            for piece in _wrapped(_screen(m.text), width):
+                lines.append((i, "text" if piece else "blank", highlight(piece, folded)))
+    return lines
+
+
+def match_lines(lines: list, terms: list) -> list:
+    """The numbers of the lines (text, tool and detail ones) that contain a term, compared as search does."""
+    folded = _folded_terms(terms)
+    if not folded:
+        return []
+    found = []
+    for n, (_, kind, text) in enumerate(lines):
+        if kind in ("text", "tool", "detail"):
+            flat = fold(text.replace(HL_ON, "").replace(HL_OFF, ""))
+            if any(t in flat for t in folded):
+                found.append(n)
+    return found
+
+
+def first_line_of(lines: list, message_index: int) -> int:
+    """The number of the first line of a message (its head when it has one, never the blank before it); for a
+    message with no lines (thinking that is hidden) that of the next one shown; the last line when there is none;
+    0 for no lines at all."""
+    for n, (i, kind, _) in enumerate(lines):
+        if kind != "blank" and i >= message_index:
+            return n
+    return max(len(lines) - 1, 0)
 
 
 # ---------------------------------------------------------------- resume
