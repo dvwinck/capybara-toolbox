@@ -48,7 +48,7 @@ python3 -I $S index                             # bring the index up to date now
 python3 -I $S status                            # the launcher, the installed copy and the index
 ```
 
-Every command takes `--lang en|pt-BR` and `--claude-dir DIR` (default: `CLAUDE_CONFIG_DIR`, else `~/.claude`). `search` returns 20 sessions unless `--limit N` says otherwise, and `--all` includes the hidden ones (below).
+Every command takes `--lang en|pt-BR` and `--claude-dir DIR` (default: `CLAUDE_CONFIG_DIR`, else `~/.claude`); a directory that does not exist is a usage error for the browser, `search`, `show`, `index` and `install`, never created. `search` returns 20 sessions unless `--limit N` says otherwise, and `--all` includes the hidden ones (below).
 
 ### The screen
 
@@ -56,7 +56,7 @@ Every command takes `--lang en|pt-BR` and `--claude-dir DIR` (default: `CLAUDE_C
 / cpi status @nov                          │ Detail
 -- Wed 26/11 ──────────────────────────────│ Title        CPI status history (named by you)
  14:02  api  CPI status history  ●         │ Id           95cdaf47-…
-    …only user and the CPI returns the…    │ Running      pid 4242, interactive, in ~/projects/api
+    …only user and the CPI returns the…    │ Running      yes, pid 4242, interactive, in ~/projects/api
 -- Mon 17/11 ──────────────────────────────│ Directory    ~/projects/api
  09:40  web  Integrations returned         │ Branch       fix-cpi-status
     …integracoes que sao devolvidas…       │ Period       2026-11-26 14:02 -> 2026-11-26 16:40 (2h 38m)
@@ -64,9 +64,9 @@ Every command takes `--lang en|pt-BR` and `--claude-dir DIR` (default: `CLAUDE_C
                                                                        2 sessions  by time
 ```
 
-- **Left, the list:** every session, newest first, under a header for each day. A row is the time, the repository (the last part of its directory), the title and its markers; when searching, a second row shows the best snippet with the match highlighted. With words in the query, a session sits on the day and time of the message that matched, so a session resumed later is still found under the month of the conversation.
+- **Left, the list:** every session, newest first, under a header for each day, with no cap on how many. A row is the time, the repository (the last part of its directory), the title and its markers; when searching, a second row shows the best snippet with the match highlighted. With words in the query, a session sits on the day and time of the message that matched, so a session resumed later is still found under the month of the conversation.
 - **Markers:** `●` open now, `sdk` started by the SDK, `↪` continued in another session, `✝` its directory is gone, `⌫` known only from the prompt history.
-- **Right, the detail:** every field the local files hold: title and where it came from (your `/rename`, the agent name, the generated title or the first prompt), id, whether it is open now (pid, kind, directory, since when), directory and other directories visited, branch, first and last activity with the duration, prompts, replies, subagents, Claude Code version, entrypoint, permission mode, cost and lines changed, files edited, pull requests, published artifacts, the session it continued in, tools used, first and last prompt.
+- **Right, the detail:** every field the local files hold: title and where it came from (your `/rename`, the agent name, the generated title or the first prompt), id, whether it is open now (yes with the pid, kind, directory and since when; no; or unknown when its process cannot be checked), directory and other directories visited, branch, first and last activity with the duration, prompts, replies, subagents, Claude Code version, entrypoint, permission mode, cost and lines changed, files edited, pull requests, published artifacts, the session it continued in, tools used, first and last prompt.
 - **The status line:** indexing progress, notices, the number of sessions and the order; the line under it lists the main keys.
 - Below 80x24 only one panel is drawn, at full width, and `Tab` switches between them. Colours use the terminal's basic eight and `NO_COLOR` turns them off.
 
@@ -144,17 +144,18 @@ A date that cannot be read is reported (`not a date: @31/02`) and ignored. `F2` 
 ## What is indexed, and where
 
 - **The index** is `<claude config dir>/session-finder/index.sqlite` (folder `0700`, file `0600`), one per Claude config directory. **It holds a copy of your conversation text**, secrets you pasted included, so it stays private and local. `purge` deletes it; any run rebuilds it.
-- **What goes in:** each prompt you typed, each text Claude answered, and each tool call as one line with its name and a short summary of its input (the Bash command, the file path), because commands are memorable. **Not indexed:** thinking, tool results, attachments, meta records and subagent transcripts. Prompts from `<claude config dir>/history.jsonl` whose session no longer has a transcript are indexed too, as history-only sessions.
-- **Freshness:** every run looks at the transcripts first. A file that only grew is read from where indexing stopped; one that was rewritten is read again; one Claude Code deleted is removed from the index, so the index never outlives the transcripts. A line still being written is left for the next run. The browser opens at once on the index it has and shows `indexing N/M` while it catches up; the first run indexes everything. Two instances at once are fine: one updates, the other reads.
-- **A damaged index, or one from another version,** is rebuilt with a notice.
+- **What goes in:** each prompt you typed, each text Claude answered, and each tool call as one line with its name and a short summary of its input (the Bash command, the file path), because commands are memorable. **Not indexed:** thinking, tool results, attachments, meta records and subagent transcripts. Prompts from `<claude config dir>/history.jsonl` whose session no longer has a transcript are indexed too, as history-only sessions; a bash-mode line there (`!command`) is indexed as a tool line.
+- **Freshness:** every run looks at the transcripts first. A file that only grew is read from where indexing stopped; one that was rewritten is read again; one Claude Code deleted is removed from the index, so the index never outlives the transcripts. A line still being written is left for the next run. The browser opens at once on the index it has and shows `indexing N/M` while it catches up; the first run indexes everything. Two instances at once are fine: one updates, the other reads (a `search` then says on stderr that another one is updating the index).
+- **A damaged index, or one from another version,** is rebuilt with a notice, whether the damage shows when it opens or later, in an update or a search; damage found again in the same run is an error.
 - session-finder never writes to Claude Code's data, never opens `sessions/*.key` or a socket, and never uses the network. Everything a transcript says is treated as data: control and bidirectional characters are replaced before display or JSON output, and lengths are capped.
-- **What reaches Claude** through the skill is `search --json`: per session the title, id, directory, branch, last activity, whether it is open, the resume command, and a snippet of at most 200 characters from your prompt or Claude's answer. The snippet is never taken from a tool line: when only a command or a path matched, it is `null` and Claude tells you to open the session in the browser. The skill never runs `show` or the text output.
+- **What reaches Claude** through the skill is `search --json`: per session the title, id, directory, branch, last activity, whether it is open, the resume command, and a snippet of at most 200 characters from your prompt or Claude's answer. The snippet only ever comes from a prompt or an answer, never from a tool line (a command, a path, a bash-mode `!` line of the prompt history): when only one of those matched, it is `null` and Claude tells you to open the session in the browser. The skill never runs `show` or the text output.
 
 ## Limits
 
 - **Local transcripts only.** Sessions on claude.ai or in the cloud are not seen, and a session whose transcript Claude Code has deleted is known only by its prompts in `history.jsonl`, if at all.
 - **The transcript format is internal and undocumented.** It was checked with Claude Code 2.1.334; unknown records are ignored and a field that cannot be found is left out, so a newer version may show less until this plugin is updated.
 - **Without FTS5** in your Python's SQLite, search works on a plain scan: slower, relevance counts only the words matched, typos are not widened, and the status line says so.
+- **Two Pythons that disagree on FTS5** (one SQLite has it, the other does not) and share one Claude config directory rebuild each other's index on every switch: run session-finder with one of them.
 - **Not in 0.1.0:** expandable rows in the detail panel (the files, commits, handoff notes and prompts of a session) and `F4` to open a file in your editor. The conversation is rendered whole when it opens, so a very long session takes a moment; each message is cut at 20,000 characters. Subagent conversations are not opened.
 - **One launcher serves one Claude config directory.** Running `install` with another `CLAUDE_CONFIG_DIR` points the launcher at that directory's copy; `--claude-dir DIR` reads any directory.
 - The clipboard needs `pbcopy`, `wl-copy` or `xclip`; without one, `y` shows the command instead. Windows is not supported (no `curses`).

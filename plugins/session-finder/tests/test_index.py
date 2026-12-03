@@ -274,6 +274,37 @@ class IndexTests(IndexCase):
         self.assertEqual(idx.session("history:" + SID_3)["first_prompt"], "the only one now")
         self.assertEqual(sf.parse_ts(MS0), idx.session("history:" + SID_3)["first_ts"])
 
+    def test_bash_mode_lines_of_the_history_are_tool_lines(self):
+        history = self.cdir / "history.jsonl"
+        history.write_bytes(lines([
+            hist(SID_2, "!git push --force", MS0),
+            hist(SID_2, "  ! ls -la ~/secret  ", MS0 + 1000),
+            hist(SID_2, "deploy the app", MS0 + 2000),
+            hist(SID_2, "what about !this", MS0 + 3000),
+        ]))
+        idx = self.open()
+        self.assertEqual(idx.update(self.cdir), counts(history=1))
+        hk = "history:" + SID_2
+        self.assertEqual(self.texts(idx, hk), [("tool", "!git push --force"), ("tool", "! ls -la ~/secret"),
+                                               ("user", "deploy the app"), ("user", "what about !this")])
+        m = idx.session(hk)
+        self.assertEqual((m["prompts"], m["first_prompt"], m["last_prompt"], m["title"], m["first_ts"]),
+                         (2, "deploy the app", "what about !this", "deploy the app", MS0 / 1000.0))
+
+    def test_an_index_made_before_bash_lines_were_tool_lines_is_corrected(self):
+        history = self.cdir / "history.jsonl"
+        history.write_bytes(lines([hist(SID_2, "!git push --force", MS0), hist(SID_2, "deploy the app", MS0 + 1000)]))
+        idx = self.open()
+        idx.update(self.cdir)
+        hk = "history:" + SID_2
+        row = json.loads(idx.conn.execute("SELECT v FROM info WHERE k = 'history.jsonl'").fetchone()[0])
+        row.pop("format")  # as an index written by 0.1.0 before this fix left it
+        idx.conn.execute("UPDATE info SET v = ? WHERE k = 'history.jsonl'", (json.dumps(row),))
+        idx.conn.execute("UPDATE messages SET role = 'user' WHERE key = ?", (hk,))
+        self.assertEqual(idx.update(self.cdir), counts(history=1))  # the history is unchanged, yet read again
+        self.assertEqual(self.texts(idx, hk), [("tool", "!git push --force"), ("user", "deploy the app")])
+        self.assertEqual(idx.update(self.cdir), counts())  # and only once
+
     def test_lone_surrogates_never_stop_the_index(self):
         # JavaScript string slicing cuts surrogate pairs; JSON.stringify writes the half as "\ud83d", json.loads
         # turns it into a lone surrogate, which SQLite cannot bind
@@ -383,6 +414,47 @@ class IndexTests(IndexCase):
         self.assertEqual(idx.update(self.cdir), counts(added=1))
         idx.close()
         self.assertFalse(self.open().reset)
+
+    def test_damage_found_after_opening_is_rebuilt_on_request(self):
+        sf = self.sf
+        write_session(self.cdir, APP, SID_1, [user("hello")])
+        idx = self.open()
+        idx.update(self.cdir)
+        self.assertFalse(idx.reset)
+        idx.rebuild()
+        self.assertTrue(idx.reset)
+        self.assertEqual(idx.sessions(), [])
+        self.assertEqual(idx.update(self.cdir), counts(added=1))
+        self.assertEqual(stat.S_IMODE(sf.index_path(self.cdir).stat().st_mode), 0o600)
+
+    def test_which_errors_are_damage(self):
+        sf = self.sf
+        for exc, want in ((sqlite3.DatabaseError("database disk image is malformed"), True),
+                          (sqlite3.DatabaseError("file is not a database"), True),
+                          (sqlite3.OperationalError("Could not decode to UTF-8 column 'meta' with text 'x'"), True),
+                          (sqlite3.OperationalError("database is locked"), False),
+                          (sqlite3.OperationalError("disk I/O error"), False),
+                          (sqlite3.OperationalError("attempt to write a readonly database"), False),
+                          (sqlite3.ProgrammingError("Cannot operate on a closed database."), False),
+                          (sqlite3.IntegrityError("UNIQUE constraint failed"), False),
+                          (OSError("no space"), False)):
+            with self.subTest(exc=exc):
+                self.assertIs(sf.damaged(exc), want)
+
+    def test_the_tool_folder_is_made_only_inside_an_existing_config_dir(self):
+        sf = self.sf
+        missing = self.cdir / "typo" / ".claude"
+        with self.assertRaises(FileNotFoundError):
+            sf.Index(sf.index_path(missing))
+        self.assertFalse((self.cdir / "typo").exists())
+        real = sf.Path.mkdir
+
+        def raced(path, *args, **kwargs):  # another instance makes the folder between the check and the mkdir
+            real(path, *args, **kwargs)
+            raise FileExistsError(str(path))
+        with mock.patch.object(sf.Path, "mkdir", raced):
+            self.open().close()
+        self.assertTrue(sf.index_path(self.cdir).exists())
 
     @unittest.skipUnless(os.name == "posix", "POSIX permissions")
     def test_index_files_are_private(self):

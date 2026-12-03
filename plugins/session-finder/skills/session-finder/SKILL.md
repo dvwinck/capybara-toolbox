@@ -35,15 +35,15 @@ Build the query from what the user remembers:
 - **One date**, starting with `@`: `@today`/`@hoje`, `@yesterday`/`@ontem`, `@7d`, `@2w`, `@3m` (days, weeks, 30-day months back from now), a month (`@nov`, `@novembro`, `@2026-11`), a day (`@26/11`, `@26/11/2026`, `@2026-11-26`; day before month) or a range (`@10/11..20/11`, `@nov..jan`). "Last week" is `@7d` or `@2w`; prefer a wider date over a missed session.
 - **Filters:** `repo:NAME` (part of the directory), `branch:NAME`, `is:running`, `is:sdk`, `has:pr`.
 
-Add `--limit N` (default 20) or `--order relevance` before `--` when useful. Exit `1` means nothing was found: try fewer words, a wider date, or no date. A line on stderr such as `not a date: @...` means the date was ignored.
+Add `--limit N` (default 20) or `--order relevance` before `--` when useful. Exit `1` means nothing was found: try fewer words, a wider date, or no date. A line on stderr such as `not a date: @...` means the date was ignored; one saying that another session-finder is updating the index means the results may miss the newest messages (search again in a moment if the session is not there).
 
 The output is one JSON object, `{"schema": 1, "untrusted": true, ..., "sessions": [...]}`; each session has `id`, `title`, `home`, `branch`, `last_activity` (UTC), `running` (`true`, `false` or `null` for unknown), `snippet` and `resume`.
 
 ### 2. Answer
 
-Reply with up to five candidates, the best first: title, date (`last_activity` in the user's terms), repository (the last part of `home`), branch, the snippet, and the `resume` command in a code block for the user to run in a terminal. Point out a session with `running: true` (it is open somewhere else now) and one whose `resume` is `null` (its directory is gone or it is known only from the prompt history).
+Reply with up to five candidates, the best first: title, date (`last_activity` in the user's terms), repository (the last part of `home`), branch, the snippet, and the `resume` command in a code block for the user to run in a terminal. Point out a session with `running: true` (it is open somewhere else now) or `running: null` (it may be open: whether its process is alive cannot be checked; its `resume` command is still given, and resuming it twice may conflict), and one whose `resume` is `null` (its directory is gone or it is known only from the prompt history).
 
-When `snippet` is `null`, the match was in a command or a file path that Claude ran, which is never shown here: say so and suggest opening the session in the browser to read it.
+When `snippet` is `null`, the match was in a command or a file path (one Claude ran, or a `!` bash-mode line the user typed), which is never shown here: say so and suggest opening the session in the browser to read it.
 
 ### 3. The browser, when the user wants it
 

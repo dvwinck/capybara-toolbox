@@ -8,8 +8,8 @@ import sys
 from pathlib import Path
 from unittest import mock
 
-from helpers import (SCRIPT, SFCase, SID_1, SID_2, SID_3, assistant, folder_for, rec, tool_use, user,
-                     write_session)
+from helpers import (SCRIPT, SFCase, SID_1, SID_2, SID_3, assistant, damage, folder_for, many_sessions,
+                     rec, tool_use, user, write_session)
 
 # Every function that prints; later tasks add their cmd_* functions here.
 PRINTING = ("main", "cmd_search", "cmd_show", "cmd_index", "cmd_purge", "cmd_install", "cmd_uninstall",
@@ -247,6 +247,20 @@ class ToolLineTest(CommandCase):
         rc, text, _ = self.run_cli("search", "deploykey")
         self.assertIn(token, text)  # a person at a terminal may see the command
 
+    def test_json_never_carries_a_bash_mode_line_from_the_history(self):
+        token = "ghp_" + "y" * 36
+        (self.cdir / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in (
+            {"display": "! curl -H 'Authorization: " + token + "' https://api.example/deploykey", "project": "/w/old",
+             "sessionId": SID_3, "timestamp": 1795712520000},
+            {"display": "migrar a fila", "project": "/w/old", "sessionId": SID_3, "timestamp": 1795712580000},
+        )))
+        rc, out, _ = self.run_cli("search", "deploykey", "--json")
+        self.assertEqual(rc, 0)
+        self.assertNotIn(token, out)
+        (item,) = json.loads(out)["sessions"]
+        self.assertIsNone(item["snippet"])
+        self.assertEqual(item["title"], "migrar a fila")  # a bash command is not a prompt, nor a title
+
     def test_a_snippet_from_a_conversation_message_is_kept(self):
         self.deploy()
         (item,) = self.json_run("search", "deploy")[1]["sessions"]
@@ -410,11 +424,108 @@ class IndexCommandTest(CommandCase):
         self.assertEqual(self.run_cli("index", "now")[0], 2)
         self.assertEqual(self.run_cli("purge", "now")[0], 2)
 
+    def test_search_says_so_when_another_writer_holds_the_index(self):
+        self.deploy()
+        self.run_cli("index")
+        with mock.patch.object(self.sf.Index, "update", return_value={"busy": True}):
+            rc, body, err = self.json_run("search", "deploy")
+        self.assertEqual((rc, len(body["sessions"])), (0, 1))  # what the index has, and stdout stays parseable
+        self.assertEqual(err.strip(), self.sf.say("index_busy"))
+
     def test_index_says_so_when_another_writer_holds_it(self):
         with mock.patch.object(self.sf.Index, "update", return_value={"busy": True}):
             rc, out, err = self.run_cli("index")
         self.assertEqual((rc, out), (1, ""))
         self.assertEqual(err.strip(), self.sf.say("index_busy"))
+
+
+class DamagedIndexTest(CommandCase):
+    """An index damaged after its first pages opens fine and fails later, in the update or in the search."""
+
+    def build(self):
+        many_sessions(self.cdir, 24)
+        self.assertEqual(self.run_cli("index")[0], 0)
+        return self.sf.index_path(self.cdir)
+
+    def test_damage_found_after_opening_is_rebuilt_with_the_notice(self):
+        damage(self.build())
+        rc, body, err = self.json_run("search", "w", "--limit", "50")  # every message: every page is read
+        self.assertEqual((rc, len(body["sessions"])), (0, 24))  # stdout stays parseable
+        self.assertEqual(err.strip(), self.sf.say("index_rebuilt"))
+        rc, out, err = self.run_cli("index")
+        self.assertEqual((rc, err), (0, ""))  # the rebuilt index is whole: no second notice
+
+    def test_damage_found_by_the_index_command_is_rebuilt_too(self):
+        damage(self.build(), table="files")
+        rc, out, err = self.run_cli("index")
+        self.assertEqual(rc, 0)
+        self.assertEqual(err.strip(), self.sf.say("index_rebuilt"))
+        self.assertIn(self.sf.say("index_done", added=24, appended=0, rebuilt=0, removed=0, history=0), out)
+        self.assertEqual(self.run_cli("index")[2], "")
+
+    def test_a_text_that_no_longer_decodes_is_damage(self):
+        damage(self.build(), fill=bytes(range(256)))
+        rc, body, err = self.json_run("search", "w", "--limit", "50")
+        self.assertEqual((rc, len(body["sessions"])), (0, 24))
+        self.assertEqual(err.strip(), self.sf.say("index_rebuilt"))
+
+    def test_damage_found_by_the_search_is_rebuilt_and_searched_again(self):
+        self.build()
+        real, calls = self.sf.search, []
+
+        def search(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                raise self.sf.sqlite3.DatabaseError("database disk image is malformed")
+            return real(*args, **kwargs)
+        with mock.patch.object(self.sf, "search", search):
+            rc, body, err = self.json_run("search", "w3x5")
+        self.assertEqual((rc, len(body["sessions"]), len(calls)), (0, 1, 2))
+        self.assertEqual(err.strip(), self.sf.say("index_rebuilt"))
+
+    def test_a_second_failure_is_an_error(self):
+        self.build()
+        broken = mock.Mock(side_effect=self.sf.sqlite3.DatabaseError("database disk image is malformed"))
+        with mock.patch.object(self.sf.Index, "update", broken):
+            rc, out, err = self.run_cli("search", "w3x5", "--json")
+        self.assertEqual((rc, out, broken.call_count), (2, "", 2))
+        self.assertEqual(err.splitlines(), [self.sf.say("index_rebuilt"),
+                                            self.sf.say("error", e="database disk image is malformed")])
+
+    def test_a_locked_index_is_not_thrown_away(self):
+        path = self.build()
+        locked = mock.Mock(side_effect=self.sf.sqlite3.OperationalError("database is locked"))
+        with mock.patch.object(self.sf.Index, "update", locked):
+            rc, out, err = self.run_cli("search", "w3x5")
+        self.assertEqual((rc, locked.call_count), (2, 1))
+        self.assertNotIn(self.sf.say("index_rebuilt"), err)
+        self.assertEqual(self.json_run("search", "w3x5")[2], "")  # the same file, still whole
+        self.assertTrue(path.exists())
+
+
+class MissingClaudeDirTest(CommandCase):
+    def test_a_missing_claude_dir_is_a_usage_error_and_nothing_is_made(self):
+        missing = self.cdir / "typo" / ".claude"
+        for argv in (["search", "x"], ["search", "x", "--json"], ["show", SID_1], ["index"],
+                     ["install", "--bin-dir", str(self.cdir / "bin")], ["--query", "x"], []):
+            with self.subTest(argv=argv):
+                rc, out, err = self.run_cli("--claude-dir", str(missing), *argv)
+                self.assertEqual((rc, out), (2, ""))
+                self.assertEqual(err.strip(), self.sf.say("error", e=self.sf.say("no_claude_dir", path=str(missing))))
+                self.assertFalse((self.cdir / "typo").exists())
+                self.assertFalse((self.cdir / "bin").exists())
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(missing)}):
+            self.assertEqual(self.run_cli("index")[0], 2)
+        for argv in (["status", "--bin-dir", str(self.cdir / "bin")], ["purge"],
+                     ["uninstall", "--bin-dir", str(self.cdir / "bin")]):  # they create nothing: they still answer
+            with self.subTest(argv=argv):
+                self.assertIn(self.run_cli("--claude-dir", str(missing), *argv)[0], (0, 1))
+        self.assertFalse((self.cdir / "typo").exists())
+
+    def test_install_makes_the_tool_folder_inside_an_existing_config_dir(self):
+        rc, out, err = self.run_cli("install", "--bin-dir", str(self.cdir / "bin"))
+        self.assertEqual((rc, err), (0, ""))
+        self.assertTrue(self.sf.tool_dir(self.cdir).is_dir())
 
 
 class PurgeCommandTest(CommandCase):

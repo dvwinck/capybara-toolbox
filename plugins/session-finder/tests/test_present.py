@@ -163,7 +163,7 @@ class DetailRowsTest(SFCase):
             ("Title", "Fix login (named by you)"),
             ("Id", SID_1),
             ("Inner ids", SID_2),
-            ("Running", "pid 4242, interactive, in /w/app, since 2026-11-26 18:00"),
+            ("Running", "yes, pid 4242, interactive, in /w/app, since 2026-11-26 18:00"),
             ("Directory", "/w/app"),
             ("Other directories", "/w/lib"),
             ("Branch", "feat/x"),
@@ -189,14 +189,23 @@ class DetailRowsTest(SFCase):
                 "subagents": 0, "version": None, "entrypoint": None, "permission_mode": None, "cost": None,
                 "files": [], "prs": [], "artifacts": [], "continued_in": None, "tools": [], "first_prompt": None,
                 "last_prompt": None, "stub": True, "history_only": False}
-        self.assertEqual(self.rows(bare), [("Title", "(untitled)"), ("Id", SID_2)])
+        self.assertEqual(self.rows(bare), [("Title", "(untitled)"), ("Id", SID_2), ("Running", "no")])
 
     def test_a_gone_directory_and_the_other_language(self):
         rows = dict(self.rows(self.full(), None, "pt-BR", isdir=lambda p: p != "/w/app"))
         self.assertEqual(rows["Diretorio"], "/w/app (nao existe mais)")
         self.assertEqual(rows["Titulo"], "Fix login (nome dado por voce)")
         self.assertEqual(rows["Periodo"], "2026-11-26 17:02 -> 2026-11-26 18:07 (1h 05m)")
-        self.assertNotIn("Ativa", rows)  # not running: no row
+        self.assertEqual(rows["Ativa"], "nao")
+
+    def test_running_is_yes_no_or_unknown(self):
+        sf = self.sf
+        run = sf.RunInfo(4242, "/w/app", None, "interactive")
+        for given, en, pt in ((run, "yes, pid 4242, interactive, in /w/app", "sim, pid 4242, interactive, em /w/app"),
+                              (None, "no", "nao"), (sf.RUNNING_UNKNOWN, "unknown", "desconhecido")):
+            with self.subTest(given=given):
+                self.assertEqual(dict(self.rows(self.full(), given))["Running"], en)
+                self.assertEqual(dict(self.rows(self.full(), given, "pt-BR"))["Ativa"], pt)
 
     def test_gone_follows_the_rule_that_resume_uses(self):
         for home in ("relative/dir", "/w/app\x1b", "/w/a\nb"):

@@ -132,6 +132,14 @@ class HitJsonTest(ResumeCase):
         self.assertIsNone(hit({"home": str(self.cdir / "gone")}, {})["resume"])
         self.assertIsNone(hit({"home": str(self.home) + "‮"}, {})["resume"])
 
+    def test_only_a_prompt_or_a_reply_gives_a_snippet(self):
+        for role, want in (("user", "the hit"), ("claude", "the hit"), ("tool", None), ("agent", None), (None, None),
+                           ("thinking", None), ("", None), ("User", None)):
+            with self.subTest(role=role):
+                hit = self.sf.Hit(meta=self.meta, snippet="the " + self.sf.HL_ON + "hit" + self.sf.HL_OFF,
+                                  snippet_role=role)
+                self.assertEqual(self.sf.hit_json(hit, {})["snippet"], want)
+
     def test_hit_json_does_not_depend_on_claude_being_installed(self):
         with mock.patch("shutil.which", return_value=None):
             self.assertEqual(self.sf.plan_resume(self.meta, {}).status, "no_claude")  # the patch does take effect
@@ -209,15 +217,19 @@ class CopyTest(SFCase):
         only = lambda name: "/usr/bin/" + name if name in found else None
         found = {"wl-copy", "xclip"}
         self.assertTrue(self.sf.copy_text("héllo", which=only, run=run))
-        self.assertEqual(calls, [(["wl-copy"], "héllo".encode("utf-8"))])  # pbcopy is missing: the next one
+        self.assertEqual(calls, [(["/usr/bin/wl-copy"], "héllo".encode("utf-8"))])  # pbcopy is missing: the next one
         calls.clear()
         found = {"xclip"}
         self.assertTrue(self.sf.copy_text("x", which=only, run=run))
-        self.assertEqual(calls, [(["xclip", "-selection", "clipboard"], b"x")])
+        self.assertEqual(calls, [(["/usr/bin/xclip", "-selection", "clipboard"], b"x")])  # the path found is run
         calls.clear()
         found = {"pbcopy", "wl-copy"}
         self.assertTrue(self.sf.copy_text("x", which=only, run=run))
-        self.assertEqual([c[0] for c in calls], [["pbcopy"]])
+        self.assertEqual([c[0] for c in calls], [["/usr/bin/pbcopy"]])
+        calls.clear()
+        relative = lambda name: {"pbcopy": "pbcopy", "wl-copy": "./wl-copy", "xclip": "/opt/x/xclip"}[name]
+        self.assertTrue(self.sf.copy_text("x", which=relative, run=run))  # a relative hit would be searched again
+        self.assertEqual([c[0] for c in calls], [["/opt/x/xclip", "-selection", "clipboard"]])
 
     def test_copy_text_reports_no_tool_and_a_failing_one(self):
         never = lambda argv, **kw: self.fail("nothing should run")
@@ -241,4 +253,4 @@ class CopyTest(SFCase):
         with mock.patch("shutil.which", return_value="/bin/pbcopy"), \
                 mock.patch("subprocess.run", return_value=mock.Mock(returncode=0)) as run:
             self.assertTrue(self.sf.copy_text("x"))
-        self.assertEqual(run.call_args.args[0], ["pbcopy"])
+        self.assertEqual(run.call_args.args[0], ["/bin/pbcopy"])

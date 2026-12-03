@@ -130,3 +130,35 @@ def write_session(cdir, folder, sid, records, raw_tail=b""):
     data = b"".join(json.dumps(r).encode("utf-8") + b"\n" for r in records)
     path.write_bytes(data + raw_tail)
     return path
+
+
+def many_sessions(cdir, count, words=300):
+    """`count` sessions in one folder, each with a long prompt and reply of words unique to it: enough pages for an
+    index whose middle can be damaged while its first pages (the header, the schema, `info`) stay whole."""
+    for n in range(count):
+        sid = "%08x-1111-4111-8111-111111111111" % n
+        text = " ".join("w%dx%d" % (n, k) for k in range(words))
+        write_session(cdir, folder_for("/w/app"), sid, [user("deploy " + text), assistant("done " + text)])
+
+
+def damage(path, fill=b"\x00", table=None):
+    """Overwrite 8 KB in the middle of a file, on a page boundary, or the root page of `table`: what a disk or a
+    crash may leave behind, past the first page (which opening reads). Zeros make SQLite report the file as
+    malformed; other bytes inside a text value make it undecodable. The root page of `files` is read by every
+    update."""
+    size = os.path.getsize(path)
+    assert size >= 64 * 1024, "too small an index to damage only its middle"
+    if table is None:
+        at, length = size // 2 // 4096 * 4096, 8192
+    else:
+        conn = sqlite3.connect(str(path))
+        try:
+            page = conn.execute("PRAGMA page_size").fetchone()[0]
+            root = conn.execute("SELECT rootpage FROM sqlite_master WHERE name = ?", (table,)).fetchone()[0]
+        finally:
+            conn.close()
+        at, length = (root - 1) * page, page
+    assert at > 0, "the first page holds the schema: damage there is found on opening"
+    with open(path, "r+b") as fh:
+        fh.seek(at)
+        fh.write((fill * length)[:length])

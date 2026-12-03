@@ -133,12 +133,21 @@ class RunningTests(RunningCase):
 class PsTests(RunningCase):
     def test_ps_is_asked_in_the_c_locale_and_utc(self):
         done = mock.Mock(returncode=0, stdout=START + "\n")
-        with mock.patch.object(self.sf.subprocess, "run", return_value=done) as run:
+        with mock.patch.object(self.sf.subprocess, "run", return_value=done) as run, \
+                mock.patch.object(self.sf.shutil, "which", return_value="/bin/ps") as which:
             self.assertEqual(self.sf.ps_lstart(42).strip(), START)
+        which.assert_called_once_with("ps")
         args, kwargs = run.call_args
-        self.assertEqual(args[0], ["ps", "-o", "lstart=", "-p", "42"])
+        self.assertEqual(args[0], ["/bin/ps", "-o", "lstart=", "-p", "42"])  # the path found, never a second search
         self.assertEqual((kwargs["env"]["LC_ALL"], kwargs["env"]["TZ"], kwargs["timeout"]), ("C", "UTC", 2))
         self.assertTrue(kwargs["capture_output"] and kwargs["text"])
+
+    def test_a_ps_not_found_or_relative_is_none(self):
+        for found in (None, "ps", "./ps", ""):
+            with self.subTest(found=found), mock.patch.object(self.sf.shutil, "which", return_value=found), \
+                    mock.patch.object(self.sf.subprocess, "run") as run:
+                self.assertIsNone(self.sf.ps_lstart(42))
+                run.assert_not_called()
 
     def test_ps_failures_are_none(self):
         for boom in (OSError("no ps"), self.sf.subprocess.TimeoutExpired("ps", 2)):

@@ -70,6 +70,7 @@ MSG = {
         "error": "error: {e}",
         "bad_flag": "--lang takes en or pt-BR",
         "bad_option": "{option} needs a value",
+        "no_claude_dir": "no Claude config directory at {path} (check --claude-dir or CLAUDE_CONFIG_DIR)",
         "bad_command": "unknown command or arguments: {command} (see --help)",
         "bad_date": "not a date: {token}",
         "index_rebuilt": "the index was damaged or from another version and has been rebuilt",
@@ -221,6 +222,7 @@ MSG = {
         "error": "erro: {e}",
         "bad_flag": "--lang aceita en ou pt-BR",
         "bad_option": "{option} precisa de um valor",
+        "no_claude_dir": "nao existe diretorio de configuracao do Claude em {path} (confira --claude-dir ou CLAUDE_CONFIG_DIR)",
         "bad_command": "comando ou argumentos desconhecidos: {command} (veja --help)",
         "bad_date": "data invalida: {token}",
         "index_rebuilt": "o indice estava danificado ou era de outra versao e foi refeito",
@@ -683,6 +685,8 @@ TOOL_SUMMARY = 200  # characters kept of a tool call's summary
 SUMMARY_FIELDS = ("command", "file_path", "path", "pattern", "url", "description")
 HISTORY = "history.jsonl"  # the prompt history, and its key in `info`
 HISTORY_KEY = "history:"  # prefix of the key of a session known only from the prompt history
+HISTORY_FORMAT = 2  # how history lines are indexed; an index that read the history another way reads it again
+# (2: a bash-mode line, `!command`, is a tool line)
 _SURROGATE_RE = re.compile("[\ud800-\udfff]")
 # what may go wrong with one file's content (a value SQLite cannot bind, a record of an unexpected shape): that
 # file is skipped and keeps its row, the rest of the run is committed
@@ -815,22 +819,52 @@ class _Stale(Exception):
     """An index file of another schema or full-text layout: it is replaced."""
 
 
+class Damaged(sqlite3.DatabaseError):
+    """A stored value the index never writes (a meta that is not a JSON object): the file is damaged."""
+
+
+def damaged(exc) -> bool:
+    """Whether an error says the index file itself is damaged: SQLite's own word for it (SQLITE_CORRUPT or
+    SQLITE_NOTADB, a plain DatabaseError), a stored text that is not UTF-8 (the index only ever stores UTF-8) or
+    a stored value of the wrong shape (Damaged). Never a locked, busy, read-only or full database, nor a mistake in
+    a statement: those are other errors, and throwing the index away would not cure them."""
+    if isinstance(exc, sqlite3.OperationalError):
+        return str(exc).startswith("Could not decode to UTF-8")
+    return type(exc) in (sqlite3.DatabaseError, Damaged)
+
+
+def stored_json(text) -> dict:
+    """A meta or state the index wrote, parsed: Damaged when it is not a JSON object."""
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        value = None
+    if not isinstance(value, dict):
+        raise Damaged("damaged value in the index")
+    return value
+
+
 class Index:
     """The SQLite index of every session: one `files` row per transcript (or history-only session) with the
     MetaBuilder state and the byte where reading stopped, and one `messages` row per searchable entry.
 
     One writer at a time (`BEGIN IMMEDIATE`); readers never wait (WAL). A corrupt file or one of another schema
-    is deleted and rebuilt (`reset`). The folder is private (0700) and so are the files (0600)."""
+    is deleted and rebuilt (`reset`); damage found later, by a read or an update, is the caller's to see
+    (`damaged`) and to cure with `rebuild`. The folder is private (0700) and so are the files (0600). The folder
+    is made inside an existing Claude config directory, never the directory itself (FileNotFoundError)."""
 
     def __init__(self, path: Path, fts: Optional[bool] = None):
         self.path = Path(path)
         self.conn = None
         self.fts = False
         self.reset = False
+        self.want_fts = fts
         folder = self.path.parent
-        if not folder.exists():
-            folder.mkdir(parents=True, mode=0o700)
+        try:
+            folder.mkdir(mode=0o700)
             os.chmod(folder, 0o700)
+        except FileExistsError:
+            pass  # there already, or made meanwhile by another instance
         try:
             self._open(fts)
         except sqlite3.OperationalError:
@@ -881,6 +915,14 @@ class Index:
                 conn.execute("ROLLBACK")
             raise
 
+    def rebuild(self) -> None:
+        """Throw this index away and open an empty one, as opening does with a file it cannot use (`reset`)."""
+        self.close()
+        self._discard()
+        self._open(self.want_fts)
+        self.reset = True
+        self._private()
+
     def _discard(self) -> None:
         for suffix in ("", "-wal", "-shm"):
             try:
@@ -905,11 +947,11 @@ class Index:
     def sessions(self) -> list:
         """The meta of every session, the most recent first."""
         rows = self.conn.execute("SELECT meta FROM files ORDER BY last_ts IS NULL, last_ts DESC, key")
-        return [json.loads(meta) for (meta,) in rows]
+        return [stored_json(meta) for (meta,) in rows]
 
     def session(self, key: str) -> Optional[dict]:
         row = self.conn.execute("SELECT meta FROM files WHERE key = ?", (key,)).fetchone()
-        return json.loads(row[0]) if row else None
+        return stored_json(row[0]) if row else None
 
     # -- updating
 
@@ -1030,8 +1072,9 @@ class Index:
 
     def _history(self, path: Path, whole: bool) -> int:
         """Index the sessions that `history.jsonl` knows and no transcript does (`history:<id>`), from where the
-        last run stopped (the whole file when it shrank or was replaced, or when `whole`). Slash commands are
-        noise and skipped. Returns how many history-only sessions were written."""
+        last run stopped (the whole file when it shrank or was replaced, when `whole`, or when the last run read it
+        in another HISTORY_FORMAT). Slash commands are noise and skipped. Returns how many history-only sessions
+        were written."""
         transcripts = {sid for (sid,) in self.conn.execute("SELECT sid FROM files WHERE key LIKE 'projects/%'")}
         for (key, sid) in list(self.conn.execute("SELECT key, sid FROM files WHERE key LIKE 'history:%'")):
             if sid in transcripts:
@@ -1046,11 +1089,13 @@ class Index:
         except OSError:
             return 0
         row = self.conn.execute("SELECT v FROM info WHERE k = ?", (HISTORY,)).fetchone()
+        known = None
         try:
             known = json.loads(row[0]) if row else None
             inode, size, mtime_ns, offset = known["inode"], known["size"], known["mtime_ns"], known["offset"]
         except (ValueError, TypeError, KeyError):
             inode = size = mtime_ns = offset = None
+        whole = whole or (isinstance(known, dict) and known.get("format") != HISTORY_FORMAT)
         if not whole and _unchanged(st, inode, size, mtime_ns):
             return 0
         start = offset if not whole and _grown(path, st, inode, size, offset) else 0
@@ -1071,7 +1116,8 @@ class Index:
         for sid, entries in groups.items():
             self._history_session(sid, entries)
         self.conn.execute("INSERT OR REPLACE INTO info(k, v) VALUES (?, ?)", (HISTORY, json.dumps(
-            {"inode": st.st_ino, "size": max(st.st_size, offset), "mtime_ns": st.st_mtime_ns, "offset": offset})))
+            {"inode": st.st_ino, "size": max(st.st_size, offset), "mtime_ns": st.st_mtime_ns, "offset": offset,
+             "format": HISTORY_FORMAT})))
         return len(groups)
 
     def _drop_history(self) -> None:
@@ -1080,9 +1126,12 @@ class Index:
         self.conn.execute("DELETE FROM info WHERE k = ?", (HISTORY,))
 
     def _history_session(self, sid: str, entries: list) -> None:
+        """Add history lines to a history-only session. A bash-mode line (`!command`, run by Claude Code's `!`
+        prefix) is stored as a tool line, as a command in a transcript is: it is searched, but it is never a prompt,
+        a title or a snippet a model is handed."""
         key = HISTORY_KEY + sid
         row = self.conn.execute("SELECT state FROM files WHERE key = ?", (key,)).fetchone()
-        agg = json.loads(row[0]) if row else {"id": sid, "cwds": [], "first_ts": None, "last_ts": None,
+        agg = stored_json(row[0]) if row else {"id": sid, "cwds": [], "first_ts": None, "last_ts": None,
                                               "prompts": 0, "first_prompt": None, "last_prompt": None}
         rows = []
         for line_offset, record, display in entries:
@@ -1092,6 +1141,9 @@ class Index:
                 agg["last_ts"] = ts if agg["last_ts"] is None else max(agg["last_ts"], ts)
             if _text(record.get("project")):
                 _add(agg["cwds"], record["project"])
+            if display.startswith("!"):
+                rows.append((key, ts, "tool", line_offset, display))
+                continue
             agg["prompts"] += 1
             agg["last_prompt"] = clean_text(display, 1000)
             agg["first_prompt"] = agg["first_prompt"] or agg["last_prompt"]
@@ -1300,16 +1352,20 @@ MIN_EXPAND = 4  # shorter words are never widened (one letter off a 1-3 letter w
 @dataclass
 class Hit:
     """One session that matches a query. The snippet is the message that matches the most groups, with HL_ON and
-    HL_OFF around each match; `snippet_role` is its role ("user", "claude" or "tool"), None without a snippet.
+    HL_OFF around each match ("" without one, None until fill_snippets fetches it when the search was asked for
+    none); `snippet_role` is that message's role ("user", "claude" or "tool"), None without a match.
     `match_ts` and `match_offset` are that message's; `score` is its bm25 (lower is better; 0.0 without FTS5);
-    `also` lists the words a typo was widened to."""
+    `also` lists the words a typo was widened to. `mid` (the message's id) and `groups` (the search's
+    expressions) are what fetching the snippet later needs."""
     meta: dict
-    snippet: str = ""
+    snippet: Optional[str] = ""
     snippet_role: Optional[str] = None
     match_ts: Optional[float] = None
     match_offset: Optional[int] = None
     score: float = 0.0
     also: list = field(default_factory=list)
+    mid: Optional[int] = None
+    groups: list = field(default_factory=list, repr=False)
 
 
 def fold(text) -> str:
@@ -1494,18 +1550,20 @@ def _epoch(moment: Optional[datetime]) -> Optional[float]:
     return None if moment is None else moment.timestamp()
 
 
-def search(index: "Index", query: Query, order: str = "time", limit: int = 500, show_hidden: bool = False,
-           running: Optional[dict] = None) -> list:
-    """The sessions a query finds, as Hits, at most `limit`. With words or phrases a session matches when each of
-    them is in at least one of its messages (all inside the date range when there is one) and is placed at the
-    best message; with a date alone, when its activity span overlaps the range; with nothing, every session.
-    Stubs and background sessions (`running`) are left out unless `show_hidden`. Order "time" is the most recent
-    match (or activity) first; "relevance" is the most groups in one message first, then the best bm25."""
+def search(index: "Index", query: Query, order: str = "time", limit: Optional[int] = None, show_hidden: bool = False,
+           running: Optional[dict] = None, snippets: bool = True) -> list:
+    """The sessions a query finds, as Hits, at most `limit` (None: every one). With words or phrases a session
+    matches when each of them is in at least one of its messages (all inside the date range when there is one) and
+    is placed at the best message; with a date alone, when its activity span overlaps the range; with nothing,
+    every session. Stubs and background sessions (`running`) are left out unless `show_hidden`. Order "time" is
+    the most recent match (or activity) first; "relevance" is the most groups in one message first, then the best
+    bm25. Snippets are the costly part: without `snippets` they are left for fill_snippets (None), so that the
+    browser pays only for the ones on screen."""
     if not index.fts:
         _register_fold(index.conn)
     groups, also = _groups(index, query)
     since, until = _epoch(query.since), _epoch(query.until)
-    metas = {key: json.loads(meta) for key, meta in index.conn.execute("SELECT key, meta FROM files")}
+    metas = {key: stored_json(meta) for key, meta in index.conn.execute("SELECT key, meta FROM files")}
     best = {}
     if groups:
         best = _matches(index, groups, since, until)
@@ -1541,18 +1599,33 @@ def search(index: "Index", query: Query, order: str = "time", limit: int = 500, 
             for hit, _, mid in found:
                 hit.score = float(scores.get(mid, (0.0,))[0])
         found.sort(key=lambda item: (-item[1], item[0].score))
-    found = found[:max(limit, 0)]
-    mids = [mid for _, _, mid in found if mid is not None]
-    if index.fts:
-        details = _fts_details(index, groups, mids, snippets=True)
-        for hit, _, mid in found:
-            if mid in details:
-                hit.score, hit.snippet = float(details[mid][0]), details[mid][1] or ""
-    else:
-        for hit, _, mid in found:
-            if mid is not None:
-                hit.snippet = _like_snippet(index, groups, mid)
-    return [hit for hit, _, _ in found]
+    found = found if limit is None else found[:max(limit, 0)]
+    for hit, _, mid in found:
+        if mid is not None:
+            hit.mid, hit.groups, hit.snippet = mid, groups, None
+    hits = [hit for hit, _, _ in found]
+    if snippets:
+        fill_snippets(index, hits)
+    return hits
+
+
+def fill_snippets(index: "Index", hits: list) -> None:
+    """Fetch the snippets still missing (None) of these hits of one search, in one query (with FTS5), with their
+    bm25. They are "" first, so a failure (an sqlite3.Error, the caller's) leaves them empty, never asked again."""
+    todo = [hit for hit in hits if hit.snippet is None]
+    for hit in todo:
+        hit.snippet = ""
+    todo = [hit for hit in todo if hit.mid is not None and hit.groups]
+    if not todo:
+        return
+    if not index.fts:
+        for hit in todo:
+            hit.snippet = _like_snippet(index, hit.groups, hit.mid)
+        return
+    details = _fts_details(index, todo[0].groups, [hit.mid for hit in todo], snippets=True)
+    for hit in todo:
+        if hit.mid in details:
+            hit.score, hit.snippet = float(details[hit.mid][0]), details[hit.mid][1] or ""
 
 
 # ---------------------------------------------------------------- running
@@ -1569,9 +1642,13 @@ class RunInfo:
 
 
 def ps_lstart(pid: int) -> Optional[str]:
-    """When `ps` says process `pid` started (`lstart`, in the C locale and UTC), or None for any failure."""
+    """When `ps` says process `pid` started (`lstart`, in the C locale and UTC), or None for any failure. The `ps`
+    found on PATH is run by its absolute path (none, or a relative hit, is a failure)."""
     try:
-        done = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], env=dict(os.environ, LC_ALL="C", TZ="UTC"),
+        exe = shutil.which("ps")
+        if not isinstance(exe, str) or not os.path.isabs(exe):
+            return None
+        done = subprocess.run([exe, "-o", "lstart=", "-p", str(pid)], env=dict(os.environ, LC_ALL="C", TZ="UTC"),
                               timeout=2, capture_output=True, text=True)
     except Exception:
         return None
@@ -1875,6 +1952,7 @@ def first_line_of(lines: list, message_index: int) -> int:
 MAX_SNIPPET_ROW = 300  # characters of a snippet row (the markers do not count)
 MAX_DETAIL_VALUE = 600  # characters of one value in the detail panel
 NO_TIME = "--:--"
+RUNNING_UNKNOWN = "unknown"  # the `run` of detail_rows for a session that may be open: whether it is cannot be told
 MARKERS = (("running", "●", "mk_running"), ("sdk", "sdk", "mk_sdk"), ("continued", "↪", "mk_continued"),
            ("gone", "✝", "mk_gone"), ("history", "⌫", "mk_history"))  # (name, what a row shows, its MSG legend id)
 _MARKER = {name: shown for name, shown, _ in MARKERS}
@@ -1981,7 +2059,8 @@ def list_rows(hits: list, running: dict, now: datetime, lang: str, isdir=os.path
     `dd/mm`, from MSG) comes whenever the local date changes. A hit sits on the day of the message that
     matched (`match_ts`), else of its last activity; one with neither goes last, under a "no date" row. A
     `session` row is `HH:MM  repo  title  markers`; a `snippet` row follows it when the hit has one and keeps
-    HL_ON and HL_OFF. Everything shown has passed safe()."""
+    HL_ON and HL_OFF (an empty one when its snippet is not fetched yet: the browser fills it with snippet_line
+    once it is on screen, and the rows never move). Everything shown has passed safe()."""
     dated, undated = [], []
     for n, hit in enumerate(hits):
         meta = hit.meta
@@ -1997,11 +2076,19 @@ def list_rows(hits: list, running: dict, now: datetime, lang: str, isdir=os.path
             no_date_said = True
             rows.append(("day", -1, _msg(lang, "no_date")))
         rows.append(("session", n, _session_text(hit, moment, running, lang, isdir)))
-        if hit.snippet:
-            line = _marked_line(hit.snippet, MAX_SNIPPET_ROW)
-            if line.replace(HL_ON, "").replace(HL_OFF, ""):
+        if hit.snippet is None:
+            rows.append(("snippet", n, ""))
+        elif hit.snippet:
+            line = snippet_line(hit.snippet)
+            if line:
                 rows.append(("snippet", n, line))
     return rows
+
+
+def snippet_line(snippet: str) -> str:
+    """The text of a snippet row: one safe line with HL_ON and HL_OFF, "" when nothing but the markers is left."""
+    line = _marked_line(snippet or "", MAX_SNIPPET_ROW)
+    return line if line.replace(HL_ON, "").replace(HL_OFF, "") else ""
 
 
 def _session_text(hit: Hit, moment: Optional[datetime], running: dict, lang: str, isdir) -> str:
@@ -2038,7 +2125,8 @@ def _duration(seconds: float) -> str:
 
 def detail_rows(meta: dict, run, now: datetime, lang: str, isdir=os.path.isdir) -> list:
     """The right panel: (label, value) for every non-empty field of the meta, in the order a person asks
-    about it. `run` is the session's RunInfo when it is open now, else None. Every string has passed safe()
+    about it. `run` is the session's RunInfo when it is open now, RUNNING_UNKNOWN when that cannot be told, else
+    None; the Running row says yes (with where and since when), unknown or no. Every string has passed safe()
     (a working directory and an artifact URL are raw in the meta), and a long value is cut."""
     rows: list = []
 
@@ -2063,10 +2151,12 @@ def detail_rows(meta: dict, run, now: datetime, lang: str, isdir=os.path.isdir) 
         else title)
     add("f_id", text_of("id"))
     add("f_inner_ids", one(", ".join(items("inner_ids"))))
-    if run is not None:
+    if isinstance(run, RunInfo):
         since = _msg(lang, "d_since").format(when=_stamp(run.started, now)) if run.started is not None else ""
-        add("f_running", _msg(lang, "d_running").format(pid=one(run.pid, 20), kind=one(run.kind, 30) or "-",
-                                                        cwd=one(run.cwd, 300), since=since))
+        add("f_running", "%s, %s" % (_msg(lang, "yes"), _msg(lang, "d_running").format(
+            pid=one(run.pid, 20), kind=one(run.kind, 30) or "-", cwd=one(run.cwd, 300), since=since)))
+    else:
+        add("f_running", _msg(lang, "running_unknown" if run == RUNNING_UNKNOWN else "no"))
     home = meta.get("home") if isinstance(meta.get("home"), str) and meta.get("home") else None
     if home:
         gone = " (%s)" % _msg(lang, "d_gone") if not usable_dir(home, isdir) else ""
@@ -2182,12 +2272,14 @@ def exec_resume(plan: ResumePlan, chdir=None, execv=None) -> None:
 
 def copy_text(text: str, which=None, run=None) -> bool:
     """Put `text` on the clipboard with the first tool of CLIPBOARD found; False when there is none or it fails.
+    The tool runs by the absolute path `which` found (a relative hit is skipped: it would be searched again).
     `which` and `run` default to shutil.which and subprocess.run, looked up when called."""
     which, run = which or shutil.which, run or subprocess.run
     for argv in CLIPBOARD:
-        if which(argv[0]) is not None:
+        exe = which(argv[0])
+        if isinstance(exe, str) and os.path.isabs(exe):
             try:
-                done = run(argv, input=text.encode("utf-8", "replace"), stdout=subprocess.DEVNULL,
+                done = run([exe] + argv[1:], input=text.encode("utf-8", "replace"), stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=2)
             except (OSError, subprocess.SubprocessError):
                 return False
@@ -2453,7 +2545,9 @@ def tail_fit(text: str, width: int, encoding: str = "utf-8") -> str:
 
 class IndexJob:
     """`Index.update` in a thread of its own, with its own Index (a SQLite connection belongs to the thread
-    that opened it). It never touches curses; the main loop reads `snapshot()`."""
+    that opened it). It never touches curses; the main loop reads `snapshot()`. An index it finds damaged is
+    rebuilt and updated again, once; then the counts carry `reset`, and the browser must open the index again
+    (its own connection still reads the file thrown away)."""
 
     def __init__(self, cdir: Path):
         self.cdir = Path(cdir)
@@ -2485,7 +2579,15 @@ class IndexJob:
         try:
             idx = Index(index_path(self.cdir))
             try:
-                counts = idx.update(self.cdir, self._progress, should_stop=self.stop.is_set)
+                try:
+                    counts = idx.update(self.cdir, self._progress, should_stop=self.stop.is_set)
+                except sqlite3.Error as exc:
+                    if idx.reset or not damaged(exc):
+                        raise
+                    idx.rebuild()
+                    counts = idx.update(self.cdir, self._progress, should_stop=self.stop.is_set)
+                if idx.reset:
+                    counts = dict(counts, reset=True)
             finally:
                 idx.close()
         except Exception as exc:  # a thread must not print over the screen: the main loop shows it
@@ -2512,6 +2614,7 @@ class App:
         self.errors: list = []  # of the query
         self.due = None  # when the query being typed runs
         self.indexing = ""
+        self.rebuilt = False  # a damaged index is rebuilt once per run; after that, damage is only said
         self.running = running_sessions(self.cdir)
         self.scr = None
         self.enc = "utf-8"
@@ -2605,9 +2708,13 @@ class App:
         query = parse_query(self.query, now)
         self.errors = query.errors
         keep = self.selected().meta.get("key") if self.selected() else None
-        try:
-            hits = search(self.index, query, order=self.order, show_hidden=self.show_hidden, running=self.running)
+        try:  # every session it finds, without a cap; the snippets come as their rows come on screen
+            hits = search(self.index, query, order=self.order, show_hidden=self.show_hidden, running=self.running,
+                          snippets=False)
         except sqlite3.Error as exc:
+            if damaged(exc) and not self.rebuilt and self.job.snapshot()[2]:
+                self.rebuild_index()
+                return
             self.flash = self.t("ui_search_error", e=safe(str(exc)))
             return
         self.hits = hits
@@ -2623,6 +2730,38 @@ class App:
         self.sel = keys.index(keep) if keep in keys else 0
         self.top = self.detail_top = 0
         self.scroll_list()
+
+    def load_snippets(self, first: int, last: int) -> None:
+        """Fetch the snippets of the rows first..last-1 that are not fetched yet, in one query, into their rows."""
+        wanted = {r: n for r, (kind, n, _) in enumerate(self.rows[max(first, 0):max(last, 0)], max(first, 0))
+                  if kind == "snippet" and self.hits[n].snippet is None}
+        if not wanted:
+            return
+        try:
+            fill_snippets(self.index, [self.hits[n] for n in wanted.values()])
+        except sqlite3.Error:
+            pass  # they stay empty
+        for r, n in wanted.items():
+            self.rows[r] = ("snippet", n, snippet_line(self.hits[n].snippet))
+
+    def rebuild_index(self) -> None:
+        """The search found the index damaged: throw it away, say so, and index again from nothing."""
+        self.rebuilt = True
+        self.hits, self.rows, self.row_of, self.end_of = [], [], {}, {}
+        self.sel = self.top = self.detail_top = 0
+        try:
+            self.index.rebuild()
+        except (sqlite3.Error, OSError) as exc:
+            self.notices.append(self.t("ui_index_failed", e=safe(str(exc))))
+            return
+        self.say_rebuilt()
+        self.job = IndexJob(self.cdir)
+        self.job.start()
+        self.indexing = ""
+
+    def say_rebuilt(self) -> None:
+        if self.t("index_rebuilt") not in self.notices:
+            self.notices.append(self.t("index_rebuilt"))
 
     def list_height(self) -> int:
         return max(self.panel_height() - 1, 1)
@@ -2666,6 +2805,16 @@ class App:
             self.notices.append(self.t("ui_index_failed", e=error))
         elif counts and counts.get("busy"):
             self.notices.append(self.t("ui_busy"))
+        if counts and counts.get("reset"):  # the update threw a damaged file away: read the new one
+            self.rebuilt = True
+            self.say_rebuilt()
+            try:
+                fresh = Index(index_path(self.cdir))
+            except (sqlite3.Error, OSError) as exc:
+                self.notices.append(self.t("ui_index_failed", e=safe(str(exc))))
+            else:
+                self.index.close()
+                self.index = fresh
         self.search_now()
         return True
 
@@ -2719,6 +2868,7 @@ class App:
         self.put(0, x, "/ " + shown, width, line_attr | (c.A_UNDERLINE if self.editing else 0), fill=self.editing)
         if not self.hits and not self.editing and self.indexing is None:
             self.put(2, x + 1, self.t("no_match"), width - 1, self.attr["note"])
+        self.load_snippets(self.top, self.top + height - 1)
         for k, (kind, n, text) in enumerate(self.rows[self.top:self.top + height - 1]):
             y = k + 1
             mine = n == self.sel and kind != "day"
@@ -2741,8 +2891,10 @@ class App:
         if hit is None:
             return []
         now = datetime.now().astimezone()
-        run = self.running.get(str(hit.meta.get("id")).lower())
-        rows = detail_rows(hit.meta, run if isinstance(run, RunInfo) else None, now, self.lang)
+        sid = str(hit.meta.get("id")).lower()
+        run = self.running.get(sid)  # running_sessions: absent when not open, None when that cannot be told
+        run = run if isinstance(run, RunInfo) else RUNNING_UNKNOWN if sid in self.running else None
+        rows = detail_rows(hit.meta, run, now, self.lang)
         if hit.meta.get("history_only"):
             rows.append((self.t("f_history_only"), self.t("r_history_only")))
         if hit.also:
@@ -2910,7 +3062,7 @@ class App:
     def run(self, stdscr) -> Optional[ResumePlan]:
         self.setup(stdscr)
         if self.index.reset:
-            self.notices.append(self.t("index_rebuilt"))
+            self.say_rebuilt()
         if not self.index.fts:
             self.notices.append(self.t("no_fts"))
         self.search_now()
@@ -3190,17 +3342,19 @@ def run_ui(cdir: Path, lang: str, query: str = "") -> int:
         here = None
     index = Index(index_path(cdir))
     job = IndexJob(cdir)
+    app = None
     try:
         job.start()
-        plan = curses.wrapper(App(curses, index, job, cdir, lang, query, here).run)
+        app = App(curses, index, job, cdir, lang, query, here)
+        plan = curses.wrapper(app.run)
     except curses.error as exc:
         print(_msg(lang, "error").format(e=safe(str(exc))), file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         return 130
-    finally:
-        job.cancel()
-        index.close()
+    finally:  # the browser may have started another update, or opened the index again, after a rebuild
+        (app.job if app is not None else job).cancel()
+        (app.index if app is not None else index).close()
     if plan is None:
         return 0
     try:
@@ -3276,17 +3430,25 @@ def purge_index(cdir: Path) -> int:
     return removed
 
 
-def open_index(cdir: Path, progress=None):
-    """(the index, what the update did): the index opened and brought up to date. A rebuilt index is said so on
-    stderr, never on stdout (a --json run must stay parseable)."""
+def with_index(cdir: Path, work, progress=None):
+    """work(index, what the update did) on the index opened and brought up to date; what it returns. A damaged
+    index, found on opening, by the update or by `work`, is rebuilt and said so on stderr, never on stdout (a
+    --json run must stay parseable); once per run: damage found again is an error. `work` prints nothing, since
+    it may run twice."""
     idx = Index(index_path(cdir))
     try:
         if idx.reset:
             print(say("index_rebuilt"), file=sys.stderr)
-        return idx, idx.update(cdir, progress)
-    except BaseException:
+        while True:
+            try:
+                return work(idx, idx.update(cdir, progress))
+            except sqlite3.Error as exc:
+                if idx.reset or not damaged(exc):
+                    raise
+            idx.rebuild()
+            print(say("index_rebuilt"), file=sys.stderr)
+    finally:
         idx.close()
-        raise
 
 
 def label(name: str) -> str:
@@ -3312,15 +3474,16 @@ def unmarked(text: str) -> str:
 
 
 def hit_json(hit: Hit, running: dict) -> dict:
-    """One search result for `--json`. Owner decision: what is here is what reaches a model, so a message that
-    matched in a tool call (a command, a path) never does: its snippet is null."""
+    """One search result for `--json`. Owner decision: what is here is what reaches a model, so only a prompt or a
+    reply gives a snippet; a message that matched in a tool call (a command, a path, a bash-mode line of the
+    history) or anything else never does: its snippet is null."""
     meta = hit.meta
 
     def one(value, limit=JSON_TEXT):
         return clean_text(value, limit) if isinstance(value, str) else None
 
     snippet = None
-    if hit.snippet_role != "tool" and hit.snippet:
+    if hit.snippet_role in ("user", "claude") and hit.snippet:
         snippet = one(unmarked(hit.snippet), JSON_SNIPPET) or None
     try:  # the command is text for another shell, so a missing `claude` here does not withhold it
         plan = plan_resume(meta, running, which=lambda name: "/usr/bin/" + name)
@@ -3365,15 +3528,14 @@ def cmd_search(args, cdir) -> int:
     order = values["--order"] or "time"
     if order not in ("time", "relevance"):
         raise UsageError(say("bad_order"))
-    idx, _ = open_index(cdir)
-    try:
-        query = parse_query(" ".join(words), datetime.now().astimezone())
-        for message in query.errors:
-            print(message, file=sys.stderr)
-        running = running_sessions(cdir)
-        hits = search(idx, query, order=order, limit=limit, show_hidden="--all" in flags, running=running)
-    finally:
-        idx.close()
+    query = parse_query(" ".join(words), datetime.now().astimezone())
+    running = running_sessions(cdir)
+    counts, hits = with_index(cdir, lambda idx, counts: (counts, search(
+        idx, query, order=order, limit=limit, show_hidden="--all" in flags, running=running)))
+    for message in query.errors:
+        print(message, file=sys.stderr)
+    if counts.get("busy"):  # another instance is writing: what the index had before it
+        print(say("index_busy"), file=sys.stderr)
     if "--json" in flags:
         print(json.dumps(envelope([hit_json(h, running) for h in hits]), ensure_ascii=False))
     else:
@@ -3411,14 +3573,12 @@ def cmd_show(args, cdir) -> int:
         raise UsageError(say("bad_command", command="show " + " ".join(safe(a[:ERROR_TOKEN_LIMIT]) for a in rest)))
     needle = rest[0]
     by_id = ID_RE.fullmatch(needle) is not None
-    idx, _ = open_index(cdir)
-    try:
+
+    def find(idx, _):
         if by_id:
-            found = [m for m in idx.sessions() if str(m.get("id")).lower().startswith(needle.lower())]
-        else:
-            found = [m for m in [idx.session(needle)] if m]
-    finally:
-        idx.close()
+            return [m for m in idx.sessions() if str(m.get("id")).lower().startswith(needle.lower())]
+        return [m for m in [idx.session(needle)] if m]
+    found = with_index(cdir, find)
     if not by_id and not found:
         raise UsageError(say("bad_id", id=safe(needle[:ERROR_TOKEN_LIMIT])))
     if len(found) > 1:
@@ -3459,8 +3619,7 @@ def cmd_index(args, cdir) -> int:
         if done % PROGRESS_EVERY == 0:
             print(say("index_progress", done=done, total=total), file=sys.stderr)
 
-    idx, counts = open_index(cdir, progress)
-    idx.close()
+    counts = with_index(cdir, lambda idx, counts: counts, progress)
     if counts["busy"]:
         print(say("index_busy"), file=sys.stderr)
         return 1
@@ -3478,6 +3637,15 @@ def cmd_purge(args, cdir) -> int:
 
 COMMANDS = {"search": cmd_search, "show": cmd_show, "index": cmd_index, "purge": cmd_purge,
             "install": cmd_install, "uninstall": cmd_uninstall, "status": cmd_status}
+# the commands that write into the Claude config directory (the browser too): they need one that exists, so that
+# a mistyped --claude-dir is said, never made; status, purge and uninstall make nothing and answer anyway
+NEEDS_CLAUDE_DIR = ("search", "show", "index", "install")
+
+
+def existing_claude_dir(cdir: Path) -> Path:
+    if not cdir.is_dir():
+        raise UsageError(say("no_claude_dir", path=safe(str(cdir))))
+    return cdir
 
 
 def take_option(args, name):
@@ -3516,11 +3684,13 @@ def main(argv):
             print(say("usage"))
             return 0
         if args and args[0] in COMMANDS:
+            if args[0] in NEEDS_CLAUDE_DIR:
+                existing_claude_dir(cdir)
             return COMMANDS[args[0]](args[1:], cdir)
         query, rest = take_option(args, "--query")
         if rest:
             raise UsageError(say("bad_command", command=" ".join(safe(a[:ERROR_TOKEN_LIMIT]) for a in rest)))
-        return run_ui(cdir, CLI_LANG, query or "")
+        return run_ui(existing_claude_dir(cdir), CLI_LANG, query or "")
     except UsageError as exc:
         print(say("error", e=exc), file=sys.stderr)
         return 2

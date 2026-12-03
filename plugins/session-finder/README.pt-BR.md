@@ -48,7 +48,7 @@ python3 -I $S index                             # atualiza o índice agora (--re
 python3 -I $S status                            # o lançador, a cópia instalada e o índice
 ```
 
-Todo comando aceita `--lang en|pt-BR` e `--claude-dir PASTA` (padrão: `CLAUDE_CONFIG_DIR`, senão `~/.claude`). O `search` devolve 20 sessões, a não ser que `--limit N` diga outra coisa, e `--all` inclui as ocultas (abaixo).
+Todo comando aceita `--lang en|pt-BR` e `--claude-dir PASTA` (padrão: `CLAUDE_CONFIG_DIR`, senão `~/.claude`); uma pasta que não existe é um erro de uso para o navegador, `search`, `show`, `index` e `install`, e nunca é criada. O `search` devolve 20 sessões, a não ser que `--limit N` diga outra coisa, e `--all` inclui as ocultas (abaixo).
 
 ### A tela
 
@@ -56,7 +56,7 @@ Todo comando aceita `--lang en|pt-BR` e `--claude-dir PASTA` (padrão: `CLAUDE_C
 / cpi status @nov                          │ Detalhe
 -- qua 26/11 ──────────────────────────────│ Titulo       CPI status history (nome dado por voce)
  14:02  api  CPI status history  ●         │ Id           95cdaf47-…
-    …only user and the CPI returns the…    │ Ativa        pid 4242, interactive, em ~/projects/api
+    …only user and the CPI returns the…    │ Ativa        sim, pid 4242, interactive, em ~/projects/api
 -- seg 17/11 ──────────────────────────────│ Diretorio    ~/projects/api
  09:40  web  Integrations returned         │ Branch       fix-cpi-status
     …integracoes que sao devolvidas…       │ Periodo      2026-11-26 14:02 -> 2026-11-26 16:40 (2h 38m)
@@ -64,9 +64,9 @@ Todo comando aceita `--lang en|pt-BR` e `--claude-dir PASTA` (padrão: `CLAUDE_C
                                                                        2 sessoes  por data
 ```
 
-- **À esquerda, a lista:** todas as sessões, da mais recente para a mais antiga, sob um cabeçalho para cada dia. Uma linha traz a hora, o repositório (a última parte do diretório), o título e as marcas; durante uma busca, uma segunda linha mostra o melhor trecho com a ocorrência destacada. Com palavras na busca, a sessão fica no dia e na hora da mensagem que casou, então uma sessão retomada depois continua sendo achada pelo mês da conversa.
+- **À esquerda, a lista:** todas as sessões, da mais recente para a mais antiga, sob um cabeçalho para cada dia, sem limite de quantidade. Uma linha traz a hora, o repositório (a última parte do diretório), o título e as marcas; durante uma busca, uma segunda linha mostra o melhor trecho com a ocorrência destacada. Com palavras na busca, a sessão fica no dia e na hora da mensagem que casou, então uma sessão retomada depois continua sendo achada pelo mês da conversa.
 - **Marcas:** `●` aberta agora, `sdk` iniciada pelo SDK, `↪` continuada em outra sessão, `✝` o diretório dela não existe mais, `⌫` conhecida só pelo histórico de prompts.
-- **À direita, o detalhe:** todo campo que os arquivos locais guardam: o título e de onde ele veio (seu `/rename`, o nome do agente, o título gerado ou o primeiro prompt), o id, se está aberta agora (pid, tipo, diretório, desde quando), o diretório e os outros diretórios visitados, a branch, a primeira e a última atividade com a duração, prompts, respostas, subagentes, a versão do Claude Code, a origem, o modo de permissão, o custo e as linhas alteradas, os arquivos editados, os pull requests, os artefatos publicados, a sessão em que ela continuou, as ferramentas usadas, o primeiro e o último prompt.
+- **À direita, o detalhe:** todo campo que os arquivos locais guardam: o título e de onde ele veio (seu `/rename`, o nome do agente, o título gerado ou o primeiro prompt), o id, se está aberta agora (sim, com o pid, o tipo, o diretório e desde quando; não; ou desconhecido quando o processo dela não pode ser conferido), o diretório e os outros diretórios visitados, a branch, a primeira e a última atividade com a duração, prompts, respostas, subagentes, a versão do Claude Code, a origem, o modo de permissão, o custo e as linhas alteradas, os arquivos editados, os pull requests, os artefatos publicados, a sessão em que ela continuou, as ferramentas usadas, o primeiro e o último prompt.
 - **A linha de status:** o progresso da indexação, avisos, o número de sessões e a ordem; a linha abaixo dela lista as teclas principais.
 - Abaixo de 80x24 só um painel é desenhado, na largura toda, e o `Tab` alterna entre eles. As cores usam as oito básicas do terminal e `NO_COLOR` as desliga.
 
@@ -144,17 +144,18 @@ Uma data que não dá para ler é avisada (`data invalida: @31/02`) e ignorada. 
 ## O que é indexado, e onde
 
 - **O índice** é `<pasta de config do claude>/session-finder/index.sqlite` (pasta `0700`, arquivo `0600`), um por pasta de configuração do Claude. **Ele guarda uma cópia do texto das suas conversas**, inclusive segredos que você colou, por isso fica privado e local. O `purge` o apaga; qualquer execução o refaz.
-- **O que entra:** cada prompt que você digitou, cada texto que o Claude respondeu e cada chamada de ferramenta como uma linha com o nome e um resumo curto da entrada (o comando Bash, o caminho do arquivo), porque comandos ficam na memória. **Não entram:** raciocínio, resultados de ferramentas, anexos, registros meta e transcrições de subagentes. Os prompts de `<pasta de config do claude>/history.jsonl` cuja sessão não tem mais transcrição também entram, como sessões só do histórico.
-- **Atualização:** toda execução olha as transcrições antes. Um arquivo que só cresceu é lido a partir de onde a indexação parou; um que foi reescrito é lido de novo; um que o Claude Code apagou sai do índice, então o índice nunca sobrevive às transcrições. Uma linha ainda sendo escrita fica para a próxima execução. O navegador abre na hora com o índice que tem e mostra `indexando N/M` enquanto se atualiza; a primeira execução indexa tudo. Duas instâncias ao mesmo tempo funcionam: uma atualiza, a outra lê.
-- **Um índice danificado, ou de outra versão,** é refeito com um aviso.
+- **O que entra:** cada prompt que você digitou, cada texto que o Claude respondeu e cada chamada de ferramenta como uma linha com o nome e um resumo curto da entrada (o comando Bash, o caminho do arquivo), porque comandos ficam na memória. **Não entram:** raciocínio, resultados de ferramentas, anexos, registros meta e transcrições de subagentes. Os prompts de `<pasta de config do claude>/history.jsonl` cuja sessão não tem mais transcrição também entram, como sessões só do histórico; uma linha de modo bash ali (`!comando`) entra como linha de ferramenta.
+- **Atualização:** toda execução olha as transcrições antes. Um arquivo que só cresceu é lido a partir de onde a indexação parou; um que foi reescrito é lido de novo; um que o Claude Code apagou sai do índice, então o índice nunca sobrevive às transcrições. Uma linha ainda sendo escrita fica para a próxima execução. O navegador abre na hora com o índice que tem e mostra `indexando N/M` enquanto se atualiza; a primeira execução indexa tudo. Duas instâncias ao mesmo tempo funcionam: uma atualiza, a outra lê (um `search` avisa então no stderr que outra está atualizando o índice).
+- **Um índice danificado, ou de outra versão,** é refeito com um aviso, quer o dano apareça ao abrir, quer depois, numa atualização ou numa busca; um dano achado de novo na mesma execução é um erro.
 - O session-finder nunca escreve nos dados do Claude Code, nunca abre `sessions/*.key` nem um socket e nunca usa a rede. Tudo o que uma transcrição diz é tratado como dado: caracteres de controle e bidirecionais são trocados antes de aparecer na tela ou no JSON, e os tamanhos têm limite.
-- **O que chega ao Claude** pela skill é o `search --json`: por sessão o título, o id, o diretório, a branch, a última atividade, se está aberta, o comando para retomar e um trecho de no máximo 200 caracteres do seu prompt ou da resposta do Claude. O trecho nunca vem de uma linha de ferramenta: quando só um comando ou um caminho casou, ele é `null` e o Claude sugere abrir a sessão no navegador. A skill nunca roda o `show` nem a saída de texto.
+- **O que chega ao Claude** pela skill é o `search --json`: por sessão o título, o id, o diretório, a branch, a última atividade, se está aberta, o comando para retomar e um trecho de no máximo 200 caracteres do seu prompt ou da resposta do Claude. O trecho só vem de um prompt ou de uma resposta, nunca de uma linha de ferramenta (um comando, um caminho, uma linha `!` de modo bash do histórico de prompts): quando só uma dessas casou, ele é `null` e o Claude sugere abrir a sessão no navegador. A skill nunca roda o `show` nem a saída de texto.
 
 ## Limites
 
 - **Só transcrições locais.** Sessões do claude.ai ou da nuvem não aparecem, e uma sessão cuja transcrição o Claude Code apagou só é conhecida pelos prompts no `history.jsonl`, quando eles existem.
 - **O formato das transcrições é interno e não documentado.** Ele foi conferido com o Claude Code 2.1.334; registros desconhecidos são ignorados e um campo que não é achado fica de fora, então uma versão mais nova pode mostrar menos até este plugin ser atualizado.
 - **Sem FTS5** no SQLite do seu Python, a busca funciona por varredura simples: mais lenta, a relevância só conta as palavras que casaram, erros de digitação não são ampliados, e a linha de status avisa.
+- **Dois Pythons que discordam sobre o FTS5** (o SQLite de um tem, o do outro não) e usam a mesma pasta de configuração do Claude refazem o índice um do outro a cada troca: rode o session-finder com um só deles.
 - **Fora da 0.1.0:** linhas expansíveis no painel de detalhe (os arquivos, commits, notas de handoff e prompts de uma sessão) e o `F4` para abrir um arquivo no seu editor. A conversa é montada inteira quando abre, então uma sessão muito longa demora um pouco; cada mensagem é cortada em 20.000 caracteres. Conversas de subagentes não abrem.
 - **Um lançador atende uma pasta de configuração do Claude.** Rodar `install` com outro `CLAUDE_CONFIG_DIR` aponta o lançador para a cópia dessa pasta; `--claude-dir PASTA` lê qualquer pasta.
 - A área de transferência precisa de `pbcopy`, `wl-copy` ou `xclip`; sem nenhum deles, o `y` mostra o comando. Windows não é suportado (não tem `curses`).

@@ -8,8 +8,11 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
-from helpers import SCRIPT, SFCase, SID_1, SID_2, assistant, folder_for, user, write_session
+from helpers import (SCRIPT, SFCase, SID_1, SID_2, assistant, damage, folder_for, many_sessions, user,
+                     write_session)
 
 try:
     import fcntl
@@ -152,3 +155,109 @@ class BrowserUnderATerminalTest(SFCase):
         os.write(self.master, ENTER + F10)
         self.assertEqual(self.finish(), 0)
         self.assertIsNone(self.ran_with())
+
+
+class BrowserLogicTest(SFCase):
+    """The browser's own logic, without curses: a fake screen of 24x80."""
+
+    def app(self, idx, job=None):
+        app = self.sf.App(SimpleNamespace(error=Exception), idx, job, self.cdir, "en", "", None)
+        app.scr = mock.Mock(getmaxyx=lambda: (24, 80))
+        return app
+
+    def index(self):
+        idx = self.sf.Index(self.sf.index_path(self.cdir))
+        self.addCleanup(lambda: idx.close())
+        return idx
+
+    def history_sessions(self, idx, count):
+        """`count` sessions straight into the index (writing that many transcripts would be slow), each with one
+        message that has the word `deploy`."""
+        sf, files, messages = self.sf, [], []
+        for n in range(count):
+            sid = "%08x-2222-4222-8222-222222222222" % n
+            meta = sf.history_meta({"id": sid, "cwds": ["/w/app"], "first_ts": 1.79e9 + n, "last_ts": 1.79e9 + n,
+                                    "prompts": 1, "first_prompt": "deploy %d" % n, "last_prompt": "deploy %d" % n})
+            files.append((meta["key"], sid, "{}", json.dumps(meta), meta["last_ts"]))
+            messages.append((meta["key"], meta["last_ts"], "user", 0, "deploy number %d" % n))
+        idx.conn.executemany("INSERT INTO files(key, sid, state, meta, last_ts) VALUES (?, ?, ?, ?, ?)", files)
+        idx.conn.executemany("INSERT INTO messages(key, ts, role, offset, text) VALUES (?, ?, ?, ?, ?)", messages)
+
+    def test_the_browser_lists_every_session(self):
+        idx = self.index()
+        self.history_sessions(idx, 520)
+        app = self.app(idx)
+        for query in ("", "deploy"):
+            with self.subTest(query=query):
+                app.query = query
+                app.search_now()
+                self.assertEqual(len(app.hits), 520)  # no cap: the list is every session it finds
+        self.assertEqual(len(self.sf.search(idx, self.sf.parse_query("deploy", self.now()), limit=20)), 20)
+
+    def now(self):
+        from datetime import datetime
+        return datetime.now().astimezone()
+
+    def test_snippets_are_fetched_for_the_rows_on_screen_only(self):
+        idx = self.index()
+        self.history_sessions(idx, 60)
+        app = self.app(idx)
+        app.query = "deploy"
+        app.search_now()
+        self.assertTrue(all(h.snippet is None for h in app.hits))  # none fetched by the search itself
+        snippet_rows = [r for r, row in enumerate(app.rows) if row[0] == "snippet"]
+        self.assertEqual(len(snippet_rows), 60)  # each keeps its row, so the list does not move when they come
+        app.load_snippets(0, 23)
+        shown = {n for kind, n, _ in app.rows[:23] if kind != "day"}
+        for n, hit in enumerate(app.hits):
+            self.assertEqual(hit.snippet is not None, n in shown)
+        n = min(shown)
+        self.assertIn(self.sf.HL_ON + "deploy" + self.sf.HL_OFF, app.hits[n].snippet)
+        self.assertIn(("snippet", n, app.hits[n].snippet), app.rows)
+
+    def test_the_cli_search_still_fetches_every_snippet(self):
+        idx = self.index()
+        self.history_sessions(idx, 30)
+        hits = self.sf.search(idx, self.sf.parse_query("deploy", self.now()))
+        self.assertTrue(all(h.snippet and self.sf.HL_ON in h.snippet for h in hits))
+
+    def test_a_damaged_index_is_rebuilt_by_the_job_and_reopened_by_the_browser(self):
+        many_sessions(self.cdir, 24)
+        idx = self.index()
+        idx.update(self.cdir)
+        idx.close()
+        damage(self.sf.index_path(self.cdir), table="files")
+        idx = self.index()  # the first page is whole: it opens
+        self.assertFalse(idx.reset)
+        job = self.sf.IndexJob(self.cdir)
+        job.start()
+        job.thread.join(30)
+        done, total, finished, counts, error = job.snapshot()
+        self.assertEqual((finished, error, counts.get("reset"), counts["added"]), (True, None, True, 24))
+        app = self.app(idx, job)
+        app.query = "w3x5"
+        self.assertTrue(app.poll())
+        self.assertIsNot(app.index, idx)  # its own connection pointed at the file thrown away
+        self.addCleanup(app.index.close)
+        self.assertEqual(app.notices, [app.t("index_rebuilt")])
+        self.assertEqual(len(app.hits), 1)
+
+    def test_damage_found_by_the_browser_search_rebuilds_once(self):
+        many_sessions(self.cdir, 24)
+        idx = self.index()
+        idx.update(self.cdir)
+        job = SimpleNamespace(snapshot=lambda: (24, 24, True, {"busy": False}, None), cancel=lambda: None)
+        app = self.app(idx, job)
+        self.addCleanup(lambda: app.job.cancel())
+        broken = mock.Mock(side_effect=self.sf.sqlite3.DatabaseError("database disk image is malformed"))
+        with mock.patch.object(self.sf, "search", broken):
+            app.search_now()
+            self.assertIsInstance(app.job, self.sf.IndexJob)  # a new update runs on the empty index
+            self.assertEqual((app.notices, app.hits), ([app.t("index_rebuilt")], []))
+            app.job.thread.join(30)
+            app.search_now()  # a second failure in the same run is only said
+        self.assertEqual(broken.call_count, 2)
+        self.assertEqual(app.notices, [app.t("index_rebuilt")])
+        self.assertIn("malformed", app.flash)
+        app.poll()
+        self.assertEqual(len(app.hits), 24)
