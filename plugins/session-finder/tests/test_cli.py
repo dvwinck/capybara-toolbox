@@ -374,6 +374,21 @@ class ShowCommandTest(CommandCase):
         self.assertEqual(item["id"], "bbbbbbbb-3333-4333-8333-333333333333")
         self.assertIs(item["running"], False)
 
+    def test_show_names_the_handoff_notes_the_session_saved(self):
+        sid = "dddddddd-5555-4555-8555-555555555555"
+        note = str(self.work / "noted" / ".handoff" / "2026-11-26-170500_noted.md")
+        self.make("noted", sid, lambda cwd: [
+            user("write the handoff", ts="2026-11-26T17:02:00.000Z", cwd=cwd),
+            assistant([tool_use("Bash", {"command": "python3 -I handoff.py write ."}, "h1")]),
+            rec("user", cwd=cwd, message={"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "h1", "content": "note saved to %s\n0 citations" % note}]}),
+        ])
+        rc, out, _ = self.run_cli("show", "dddddddd")
+        self.assertEqual(rc, 0)
+        self.assertRegex(out, r"(?m)^%s +%s$" % (re.escape(self.sf.MSG["en"]["f_handoffs"]), re.escape(note)))
+        (item,) = self.json_run("show", "dddddddd")[1]["sessions"]
+        self.assertEqual(item["handoffs"], [note])
+
     def test_show_json_caps_strings_and_lists(self):
         sid = "cccccccc-4444-4444-8444-444444444444"
         self.make("big", sid, lambda cwd: [

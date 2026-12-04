@@ -1,3 +1,4 @@
+import os
 from datetime import datetime, timedelta, timezone
 
 from helpers import SFCase, SID_1, SID_2, SID_3
@@ -277,3 +278,131 @@ class MarkedPartsTest(SFCase):
         self.assertEqual(sf.tail_fit("abcdef", 4), "cdef")
         self.assertEqual(sf.tail_fit("ab", 4), "ab")
         self.assertEqual(sf.tail_fit("x\u00e7", 4, encoding="ascii"), "x?")
+
+
+NOTE_PT = """# Handoff - 2026-11-26 17:05 - feat/x
+
+| Metainfo da sessao | |
+|---|---|
+| Modelo | Claude Opus 5.5 |
+| Status | Pronto \\| falta o merge |
+| Gravada em | 2026-11-26 17:05 |
+
+## Estado do git
+
+- Branch: feat/x, ponta abc1234
+
+## O que foi feito
+- Corrigi o login em `file:app/login.py` com o commit `commit:abc1234`.
+- Testes novos
+  em duas linhas.
+
+Um paragrafo solto.
+
+## Proximos passos
+1. Fazer o merge.
+
+<!-- handoff:data {"schema":1,"meta":[["Modelo","Claude Opus 5.5"],["Status","Pronto | falta o merge"]]} -->
+"""
+
+NOTE_EN = """# Handoff - 2026-11-27 09:00 - main
+
+| Session metainfo | |
+|---|---|
+| Status | Done. |
+
+### What was done
+1. First thing.
+2) **Second:** `thing`.
+"""
+
+
+class HandoffSummaryTest(SFCase):
+    def test_status_and_what_was_done_of_a_pt_br_note(self):
+        self.assertEqual(self.sf.handoff_summary(NOTE_PT), {
+            "status": "Pronto | falta o merge",
+            "done": ["Corrigi o login em app/login.py com o commit abc1234.", "Testes novos em duas linhas.",
+                     "Um paragrafo solto."],
+            "done_more": 0})
+
+    def test_an_english_note_without_a_data_block_uses_the_header_table(self):
+        self.assertEqual(self.sf.handoff_summary(NOTE_EN),
+                         {"status": "Done.", "done": ["First thing.", "Second: thing."], "done_more": 0})
+
+    def test_the_table_row_is_unescaped_when_the_data_block_is_damaged(self):
+        text = NOTE_PT.replace('"schema":1', '"schema":')
+        self.assertEqual(self.sf.handoff_summary(text)["status"], "Pronto | falta o merge")
+
+    def test_a_note_without_the_section_or_status(self):
+        self.assertEqual(self.sf.handoff_summary("# Handoff\n\n## Next steps\n- x\n"),
+                         {"status": None, "done": [], "done_more": 0})
+
+    def test_items_are_capped_safe_and_one_line(self):
+        sf = self.sf
+        items = "".join("- item %d \x1b[31m‮\n" % i for i in range(sf.MAX_HANDOFF_ITEMS + 3))
+        summary = sf.handoff_summary("## What was done\n" + items + "- " + "w" * 5000 + "\n")
+        self.assertEqual(len(summary["done"]), sf.MAX_HANDOFF_ITEMS)
+        self.assertEqual(summary["done_more"], 4)
+        for text in summary["done"]:
+            self.assertEqual(text, sf.safe(text))
+        self.assertEqual(summary["done"][0], "item 0 �[31m�")
+
+
+class HandoffInfoTest(SFCase):
+    def test_the_newest_readable_note_with_the_count_of_the_others(self):
+        texts = {"/r/.handoff/2026-11-26-170500_a.md": NOTE_PT, "/r/.handoff/2026-11-26-170500-2_a.md": NOTE_EN}
+        paths = list(texts) + ["/r/.handoff/2026-11-27-080000.md"]  # the newest, deleted
+        info = self.sf.handoff_info(paths, read=texts.get)
+        self.assertEqual((info["name"], info["older"], info["gone"], info["status"]),
+                         ("2026-11-26-170500-2_a.md", 2, False, "Done."))
+
+    def test_no_note_and_every_note_gone(self):
+        sf = self.sf
+        self.assertIsNone(sf.handoff_info([]))
+        self.assertIsNone(sf.handoff_info(None))
+        info = sf.handoff_info(["/r/.handoff/2026-11-26-170500.md", "/r/.handoff/2026-11-27-080000.md"],
+                               read=lambda p: None)
+        self.assertEqual(info, {"name": "2026-11-27-080000.md", "older": 1, "gone": True, "status": None, "done": [],
+                                "done_more": 0})
+
+    def test_read_handoff_reads_only_a_regular_file_that_is_not_too_big(self):
+        sf = self.sf
+        folder = self.cdir / "notes"
+        folder.mkdir()
+        note = folder / "2026-11-26-170500.md"
+        note.write_text("ação\n", encoding="utf-8")
+        self.assertEqual(sf.read_handoff(str(note)), "ação\n")
+        self.assertIsNone(sf.read_handoff(str(folder)))
+        self.assertIsNone(sf.read_handoff(str(folder / "missing.md")))
+        self.assertIsNone(sf.read_handoff("bad\x00path"))
+        big = folder / "2026-11-26-170501.md"
+        big.write_bytes(b"x" * (sf.MAX_HANDOFF_BYTES + 1))
+        self.assertIsNone(sf.read_handoff(str(big)))
+        if hasattr(os, "mkfifo"):
+            fifo = folder / "2026-11-26-170502.md"
+            os.mkfifo(str(fifo))
+            self.assertIsNone(sf.read_handoff(str(fifo)))  # returns at once: a FIFO is never waited on
+
+
+class HandoffRowsTest(SFCase):
+    full = DetailRowsTest.full
+
+    def test_the_note_status_and_what_was_done_follow_the_period(self):
+        info = {"name": "2026-11-26-170500_fix.md", "older": 1, "gone": False, "status": "Ready",
+                "done": ["one", "two"], "done_more": 3}
+        rows = self.sf.detail_rows(self.full(), None, NOW, "en", isdir=lambda p: True, handoff=info)
+        start = [label for label, _ in rows].index("Period") + 1
+        self.assertEqual(rows[start:start + 5], [
+            ("Handoff", "2026-11-26-170500_fix.md (1 older)"), ("Status", "Ready"), ("Done", "one"), ("", "two"),
+            ("", "and 3 more")])
+        self.assertEqual(rows[start + 5][0], "Prompts")
+
+    def test_a_gone_note_in_portuguese(self):
+        info = {"name": "2026-11-26-170500.md", "older": 0, "gone": True, "status": None, "done": [], "done_more": 0}
+        rows = self.sf.detail_rows(self.full(), None, NOW, "pt-BR", isdir=lambda p: True, handoff=info)
+        self.assertIn(("Handoff", "2026-11-26-170500.md (nao existe mais)"), rows)
+        self.assertNotIn("Status", dict(rows))
+        info.update(gone=False, older=2, status="Pronto", done=["a"])
+        rows = self.sf.detail_rows(self.full(), None, NOW, "pt-BR", isdir=lambda p: True, handoff=info)
+        self.assertIn(("Handoff", "2026-11-26-170500.md (mais 2 antigas)"), rows)
+        self.assertIn(("Feito", "a"), rows)

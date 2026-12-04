@@ -117,8 +117,8 @@ class MetaTests(SFCase):
         self.assertEqual(set(m), {
             "key", "id", "folder", "inner_ids", "title", "title_source", "home", "cwds", "branch", "branches",
             "first_ts", "last_ts", "prompts", "replies", "subagents", "version", "entrypoint", "permission_mode",
-            "cost", "files", "prs", "artifacts", "continued_in", "tools", "first_prompt", "last_prompt", "stub",
-            "history_only"})
+            "cost", "files", "prs", "artifacts", "continued_in", "tools", "handoffs", "first_prompt", "last_prompt",
+            "stub", "history_only"})
 
     def test_mode_is_the_fallback_for_the_permission_mode_and_a_session_without_cost_has_none(self):
         m = build(self.sf, [user("a"), rec("mode", mode="plan")]).meta()
@@ -175,3 +175,55 @@ class MetaTests(SFCase):
         self.assertTrue(m["stub"])
         self.assertEqual((m["title"], m["first_ts"], m["last_ts"], m["prompts"]), ("Just a title", None, None, 0))
         self.assertFalse(build(self.sf, [assistant("hi")]).meta()["stub"])
+
+
+class HandoffPathTests(SFCase):
+    NOTE = "/w/app/.handoff/2026-11-26-170500_fix-login.md"
+
+    def handoffs(self, *results):
+        records = [tool_result("t%d" % k, text) for k, text in enumerate(results)]
+        return build(self.sf, records).meta()["handoffs"]
+
+    def test_the_note_a_write_saved_is_kept_in_either_language_and_as_json(self):
+        pt = "/w/app/.handoff/2026-11-26-170501.md"
+        out = "/tmp/notes/2026-11-26-170502-2_x.md"
+        self.assertEqual(self.handoffs(
+            "note saved to %s\n3 citations, 0 not verified" % self.NOTE,
+            "Exit code 1\nnota gravada em %s\n2 citacoes, 1 nao verificada" % pt,
+            json.dumps({"schema": 1, "path": out, "session": "x"}, indent=2)), [self.NOTE, pt, out])
+
+    def test_a_list_of_blocks_and_a_path_with_spaces_and_accents(self):
+        path = "/w/my app/projeto/.handoff/2026-11-26-170500_sessao.md"
+        record = rec("user", message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [
+            {"type": "text", "text": "nota gravada em %s\r" % path}]}]})
+        accented = "/w/a\u00e7\u00e3o/.handoff/2026-11-26-170500.md"
+        json_text = json.dumps({"path": accented})  # ensure_ascii: the path is \u-escaped
+        meta = build(self.sf, [record, tool_result("u", json_text)]).meta()
+        self.assertEqual(meta["handoffs"], [path, accented])
+
+    def test_text_that_only_mentions_a_note_is_not_one(self):
+        self.assertEqual(self.handoffs(
+            "64\tThe tool prints `note saved to <path>` (pt-BR `nota gravada em <path>`)",
+            "see: note saved to %s" % self.NOTE,               # not at the start of a line
+            "note saved to relative/.handoff/2026-11-26-170500.md",  # not absolute
+            "note saved to /w/app/notes.md",                    # not a note's file name
+            json.dumps({"path": "/w/app/README.md"}),
+            "nothing here"), [])
+
+    def test_a_prompt_is_never_read_for_notes_and_duplicates_are_kept_once(self):
+        records = [user("note saved to %s" % self.NOTE), tool_result("a", "note saved to %s" % self.NOTE),
+                   tool_result("b", "note saved to %s" % self.NOTE)]
+        self.assertEqual(build(self.sf, records).meta()["handoffs"], [self.NOTE])
+        self.assertEqual(build(self.sf, records[:1]).meta()["handoffs"], [])
+
+    def test_notes_are_capped_in_first_written_order(self):
+        texts = ["note saved to /r/.handoff/2026-11-26-1700%02d.md" % i for i in range(25)]
+        kept = self.handoffs(*texts)
+        self.assertEqual(kept, ["/r/.handoff/2026-11-26-1700%02d.md" % i for i in range(self.sf.MAX_HANDOFFS)])
+
+    def test_an_old_state_without_handoffs_continues(self):
+        state = build(self.sf, [user("a")]).state()
+        del state["handoffs"]
+        resumed = self.sf.MetaBuilder.from_state(state)
+        resumed.feed(tool_result("t", "note saved to %s" % self.NOTE))
+        self.assertEqual(resumed.meta()["handoffs"], [self.NOTE])
