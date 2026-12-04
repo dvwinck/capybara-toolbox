@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# session-finder 0.1.0 - find, read and resume any Claude Code session from a two-panel terminal browser
+# session-finder 0.2.0 - find, read and resume any Claude Code session from a two-panel terminal browser
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Diogo Winck
 """session-finder: indexes the transcripts Claude Code keeps under `<claude dir>/projects/` and lets you find
@@ -44,7 +44,7 @@ from typing import Iterator, Optional
 
 # ---------------------------------------------------------------- constants and messages
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 LANGS = ("en", "pt-BR")
 DEFAULT_LANG = LANGS[0]

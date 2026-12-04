@@ -6,6 +6,8 @@ All notable changes to the **session-finder** plugin are documented here. The fo
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-04
+
 ### Added
 - **The handoff note in the detail panel**: when a session saved a note with housekeeping's handoff, the right panel shows, after the period, the note's file name, its `Status` row and the items of its "What was done" section (pt-BR "O que foi feito"), up to 12. The index learns the note from the `note saved to <path>` line (pt-BR `nota gravada em <path>`, or the `path` of `--json`) in the session's tool results; with several notes the newest that still exists is shown, with how many are older, and a deleted one is marked gone. The note is only read: a regular file of at most 1 MB, opened without blocking. `show` lists the notes under "Handoff notes".
 

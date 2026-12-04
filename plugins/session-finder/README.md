@@ -157,7 +157,7 @@ A date that cannot be read is reported (`not a date: @31/02`) and ignored. `F2` 
 - **The transcript format is internal and undocumented.** It was checked with Claude Code 2.1.334; unknown records are ignored and a field that cannot be found is left out, so a newer version may show less until this plugin is updated.
 - **Without FTS5** in your Python's SQLite, search works on a plain scan: slower, relevance counts only the words matched, typos are not widened, and the status line says so.
 - **Two Pythons that disagree on FTS5** (one SQLite has it, the other does not) and share one Claude config directory rebuild each other's index on every switch: run session-finder with one of them.
-- **Not in 0.1.0:** expandable rows in the detail panel (the files, commits and prompts of a session, and opening a handoff note) and `F4` to open a file in your editor. The conversation is rendered whole when it opens, so a very long session takes a moment; each message is cut at 20,000 characters. Subagent conversations are not opened.
+- **Not yet:** expandable rows in the detail panel (the files, commits and prompts of a session, and opening a handoff note) and `F4` to open a file in your editor. The conversation is rendered whole when it opens, so a very long session takes a moment; each message is cut at 20,000 characters. Subagent conversations are not opened.
 - **One launcher serves one Claude config directory.** Running `install` with another `CLAUDE_CONFIG_DIR` points the launcher at that directory's copy; `--claude-dir DIR` reads any directory.
 - The clipboard needs `pbcopy`, `wl-copy` or `xclip`; without one, `y` shows the command instead. Windows is not supported (no `curses`).
 

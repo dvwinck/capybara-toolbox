@@ -14,7 +14,7 @@ What the Capybara Toolbox may still build, and what has already been decided. De
 | --- | --- |
 | **Approved (14)** | diff-board, publish-check, question-board, tidy-board, commit-groups, handoff, memory-board, doc-truth, safety-net, todo-sweep, calm-mode, loadout-board, session-recall, issue-triage-board |
 | **Maybe (1)** | variant-board (undecided; revisit in the next round) |
-| **Reopened (1)** | session-finder (added 2026-10-13; scope refined and approved 2026-10-14; shelved the same day, owner: "does not seem useful"; reopened on 2026-12-02 as a terminal UI and built, 0.1.0) |
+| **Reopened (1)** | session-finder (added 2026-10-13; scope refined and approved 2026-10-14; shelved the same day, owner: "does not seem useful"; reopened on 2026-12-02 as a terminal UI and built, 0.1.0; 0.2.0 shows the handoff note) |
 | **Rejected (5)** | review-map, skill-check, settings-doctor, changelog-keeper, guard-recipes |
 
 ## Full list
@@ -43,7 +43,7 @@ Effort: S = days, M = about a week, L = several weeks. "Filler" means score 18 o
 | 18 | variant-board | Maybe (filler) | 3 | 5 | 15 | M | Pick among N UI variants rendered as image cards. |
 | 19 | session-recall | Approved (filler) | 3 | 4 | 12 | M | Approve which snippets of old transcripts are re-injected into context. |
 | 20 | issue-triage-board | Approved (filler) | 4 | 3 | 12 | M | Approve per issue before applying `gh` labels/close/duplicate actions. |
-| 21 | session-finder | Built (0.1.0), TUI | - | - | - | L | Two-panel terminal browser that finds any Claude Code session across projects by words from its conversation and an approximate date (local SQLite FTS5 index), shows its metadata, reads the conversation and resumes it with `claude --resume`; a `search --json` lets Claude answer with the candidates. |
+| 21 | session-finder | Built (0.2.0), TUI | - | - | - | L | Two-panel terminal browser that finds any Claude Code session across projects by words from its conversation and an approximate date (local SQLite FTS5 index), shows its metadata, reads the conversation and resumes it with `claude --resume`; a `search --json` lets Claude answer with the candidates. |
 
 ## Evidence and main objection, per skill
 
@@ -74,7 +74,7 @@ Each approved skill is refined one at a time, with scope questions judged in an 
 | Skill | Status | Refinement |
 | --- | --- | --- |
 | question-board | Built (ar-board 1.2.0) | [docs/refinements/question-board.md](docs/refinements/question-board.md) · [docs/plans/question-board.md](docs/plans/question-board.md) |
-| session-finder | Built (0.1.0), TUI; shelved 2026-10-14, reopened 2026-12-02 as a terminal UI | [docs/refinements/session-finder-tui.md](docs/refinements/session-finder-tui.md) · [docs/plans/session-finder.md](docs/plans/session-finder.md) · [docs/refinements/session-finder.md](docs/refinements/session-finder.md) (the shelved scope) |
+| session-finder | Built (0.2.0), TUI; shelved 2026-10-14, reopened 2026-12-02 as a terminal UI | [docs/refinements/session-finder-tui.md](docs/refinements/session-finder-tui.md) · [docs/plans/session-finder.md](docs/plans/session-finder.md) · [docs/refinements/session-finder.md](docs/refinements/session-finder.md) (the shelved scope) |
 | tidy-board | Built (0.1.0) | [docs/refinements/tidy-board.md](docs/refinements/tidy-board.md) · [prototype](docs/refinements/tidy-board-prototype.html) · [docs/plans/tidy-board.md](docs/plans/tidy-board.md) |
 | publish-check | Built (0.1.0) | [docs/refinements/publish-check.md](docs/refinements/publish-check.md) · [docs/plans/publish-check.md](docs/plans/publish-check.md) |
 | housekeeping (doc-truth, handoff, todo-sweep) | Built (housekeeping 0.3.0: doc-truth, handoff, todo-sweep) | [docs/refinements/housekeeping.md](docs/refinements/housekeeping.md) · [docs/plans/housekeeping.md](docs/plans/housekeeping.md) |
