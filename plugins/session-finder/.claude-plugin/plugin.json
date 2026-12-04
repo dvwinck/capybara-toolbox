@@ -1,7 +1,7 @@
 {
   "name": "session-finder",
   "description": "A two-panel terminal browser in the spirit of Midnight Commander that finds any Claude Code session by words from its conversation and an approximate date, shows its metadata, lets you read it and resumes it with `claude --resume`.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": {
     "name": "Diogo Winck",
     "email": "diogo.winck@gmail.com"
