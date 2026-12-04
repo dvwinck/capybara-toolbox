@@ -1,6 +1,6 @@
 # Design: session-finder, a terminal commander for Claude Code sessions
 
-- **Status:** design, written 2026-12-02 on `feat/session-finder`; the last open questions were answered by the owner on 2026-12-03 (question-board round `session-finder-plano-2026-12-03`). The implementation plan is `docs/plans/session-finder.md`.
+- **Status:** built as session-finder 0.1.0 (milestones M1 and M2) on `feat/session-finder`, 2026-12-03; design written 2026-12-02, the last open questions answered by the owner on 2026-12-03 (question-board round `session-finder-plano-2026-12-03`). The implementation plan is `docs/plans/session-finder.md`. M3 (expandable detail rows, `F4`, `T`, `has:handoff`) is not built. The manual checks in a real terminal are listed in the plugin README, under "Try it from a clone".
 - **Reopens** backlog #21 (`session-finder`), shelved on 2026-10-14 as "does not seem useful" (see `session-finder.md` in this folder). That refinement's own reopen rule was "the number of sessions keeps growing": it counted 287 sessions; on 2026-12-02 there are 966 with a conversation in 85 project folders. Its measured facts about the transcript format are still the reference and are not repeated here unless they changed; this document **replaces its scope** (web panel and iTerm2 toolbelt) with a terminal UI.
 - **Effort:** L as a whole (milestones below).
 

@@ -177,3 +177,25 @@ python3 plugins/session-finder/tools/sync.py --check           # version, manife
 ```
 
 The `curses` layer is checked by hand in a real terminal (light and dark themes, 80x24 and wide), like the ar-board panel's JavaScript.
+
+### Try it from a clone
+
+In iTerm2 or Terminal.app, not inside Claude Code (the browser takes the whole screen):
+
+```bash
+S=plugins/session-finder/skills/session-finder/scripts/session_finder.py
+python3 -I $S                    # the browser straight from the clone; the first run indexes everything
+python3 -I $S install            # then `session-finder` from any folder
+session-finder status
+claude --plugin-dir plugins/session-finder   # the skill, before the plugin is in the catalog
+```
+
+What to check by hand before a release:
+
+- **Search:** `/`, a few words you remember and a rough date (`cpi status @nov`); the list follows as you type, `F2` switches the order.
+- **Read:** `Enter` opens the conversation at the match; `n`/`N`, `t`, `Enter` on a tool call, `q` back to the same selection.
+- **Resume:** `F5` leaves the browser and starts `claude --resume` in the session's own directory; on a session open elsewhere it asks first. `y` copies the command.
+- **The screen:** a light and a dark theme, a small window (80x24) and a wide one; nothing overlaps or breaks.
+- **A long session:** open the largest transcript (`ls -S ~/.claude/projects/*/*.jsonl | head -1`; the file name is the session id, `show <id>` gives its title to search for) and see how long it takes.
+
+`session-finder uninstall --purge` removes the launcher, the copy and the index afterwards.

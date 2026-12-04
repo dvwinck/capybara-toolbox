@@ -177,3 +177,25 @@ python3 plugins/session-finder/tools/sync.py --check           # versão, manife
 ```
 
 A camada `curses` é conferida à mão num terminal de verdade (temas claro e escuro, 80x24 e largo), como o JavaScript do painel do ar-board.
+
+### Testar a partir de um clone
+
+No iTerm2 ou no Terminal.app, não dentro do Claude Code (o navegador ocupa a tela toda):
+
+```bash
+S=plugins/session-finder/skills/session-finder/scripts/session_finder.py
+python3 -I $S                    # o navegador direto do clone; a primeira execução indexa tudo
+python3 -I $S install            # depois, `session-finder` de qualquer pasta
+session-finder status
+claude --plugin-dir plugins/session-finder   # a skill, antes de o plugin estar no catálogo
+```
+
+O que conferir à mão antes de uma versão:
+
+- **Busca:** `/`, algumas palavras de que você lembra e uma data aproximada (`cpi status @nov`); a lista acompanha a digitação, `F2` troca a ordem.
+- **Leitura:** `Enter` abre a conversa no trecho encontrado; `n`/`N`, `t`, `Enter` numa chamada de ferramenta, `q` volta para a mesma seleção.
+- **Retomar:** `F5` sai do navegador e inicia `claude --resume` na pasta da própria sessão; numa sessão aberta em outro lugar, pergunta antes. `y` copia o comando.
+- **A tela:** um tema claro e um escuro, uma janela pequena (80x24) e uma larga; nada se sobrepõe nem quebra.
+- **Uma sessão longa:** abra a maior transcrição (`ls -S ~/.claude/projects/*/*.jsonl | head -1`; o nome do arquivo é o id da sessão, e `show <id>` dá o título para buscar) e veja quanto tempo leva.
+
+Depois, `session-finder uninstall --purge` remove o lançador, a cópia e o índice.
