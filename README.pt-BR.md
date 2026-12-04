@@ -23,6 +23,7 @@ Uma coleção pequena e cuidadosa de skills e plugins para o [Claude Code](https
 | [**housekeeping**](plugins/housekeeping/README.pt-BR.md) | Ferramentas pequenas que mantêm um repositório e uma sessão de trabalho honestos sem mexer nos seus arquivos versionados. O doc-truth confere se o que seus documentos markdown dizem existe (caminhos citados, links e âncoras, paridade de títulos EN/PT-BR, versões e lista de plugins contra os manifestos); o handoff escreve uma nota de fim de sessão com os fatos do git e as citações conferidos; o todo-sweep faz a triagem de comentários TODO e FIXME, do mais antigo ao mais novo, num painel local. | [CHANGELOG](plugins/housekeeping/CHANGELOG.md) |
 | [**header-footer**](plugins/header-footer/README.pt-BR.md) | Uma linha de header no topo de cada resposta do Claude (hora, data, branch e mais), calculada por um hook para nunca ser chutada, e um footer configurável na status line (tokens da sessão, limites do plano, relógio, branch, modelo, contexto). Um arquivo de configuração e um comando para ligar ou desligar cada parte ou escolher seus campos. | [CHANGELOG](plugins/header-footer/CHANGELOG.md) |
 | [**tab-keeper**](plugins/tab-keeper/README.pt-BR.md) | As janelas, abas e painéis do iTerm2 salvos com a sessão do Claude que roda em cada um, e reabertos depois com cada sessão retomada no seu painel. Depois de um travamento ou de um reinício, reabre as sessões do Claude cujo painel sumiu, a partir de um registro que os hooks mantêm. Nada abre antes de você ver o plano. Só macOS com iTerm2. | [CHANGELOG](plugins/tab-keeper/CHANGELOG.md) |
+| [**session-finder**](plugins/session-finder/README.pt-BR.md) | Um navegador de terminal com dois painéis, no espírito do Midnight Commander, que acha qualquer sessão do Claude Code por palavras da conversa e uma data aproximada, mostra seus metadados, deixa você lê-la e a retoma com `claude --resume`. O Claude pode fazer a mesma busca e responder com o comando para retomar. O índice fica local, na sua pasta de configuração do Claude. | [CHANGELOG](plugins/session-finder/CHANGELOG.md) |
 
 ## Instalação
 
@@ -36,6 +37,7 @@ Dentro do Claude Code:
 /plugin install housekeeping@capybara-toolbox
 /plugin install header-footer@capybara-toolbox
 /plugin install tab-keeper@capybara-toolbox
+/plugin install session-finder@capybara-toolbox
 ```
 
 Instale só os plugins que quiser, reinicie o Claude Code e peça em linguagem natural ou chame a skill pelo nome:
@@ -48,6 +50,7 @@ Instale só os plugins que quiser, reinicie o Claude Code e peça em linguagem n
 | housekeeping | *"confere os docs"*, *"faz o handoff"*, *"faz a triagem dos TODOs"* | `/housekeeping:doc-truth`, `/housekeeping:handoff`, `/housekeeping:todo-sweep` |
 | header-footer | *"põe a branch no header"*, *"liga o footer"* | `/header-footer:header-footer` |
 | tab-keeper | *"salva minhas abas"*, *"o iTerm fechou, reabre minhas sessões"* | `/tab-keeper:tab-keeper` |
+| session-finder | *"acha a sessão onde falamos de X"*, *"instala o navegador de sessões"* | `/session-finder:session-finder`; o navegador: `session-finder` num terminal |
 
 <details>
 <summary>Outras formas de instalar</summary>
@@ -88,6 +91,7 @@ git clone https://github.com/dvwinck/capybara-toolbox.git
 │   ├── housekeeping/
 │   ├── header-footer/                # também traz um hook (hooks/hooks.json)
 │   ├── tab-keeper/                   # também traz hooks; fala com o iTerm2 pelo osascript
+│   ├── session-finder/               # um navegador curses e um índice SQLite FTS5
 │   └── tidy-board/                   # embute uma cópia gerada do motor do ar-board
 │       ├── .claude-plugin/plugin.json
 │       ├── skills/tidy-board/        # SKILL.md, scripts/, examples/
