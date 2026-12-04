@@ -53,7 +53,7 @@ CLI_LANG = DEFAULT_LANG  # set once per run by main()
 
 ENV_CONFIG = "CLAUDE_CONFIG_DIR"
 TESTED_CLAUDE = "2.1.334"  # the Claude Code version the transcript format was checked against
-SCHEMA = 1  # version of the index layout; another number means rebuild
+SCHEMA = 2  # version of the index layout; another number means rebuild (2: the meta keeps the handoff notes)
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 MSG = {
@@ -134,6 +134,7 @@ MSG = {
         "f_stub": "Stub",
         "f_history_only": "History only",
         "f_running": "Running",
+        "f_handoffs": "Handoff notes",
         "view_you": "You",
         "view_claude": "Claude",
         "view_thinking": "thinking",
@@ -155,6 +156,11 @@ MSG = {
         "d_gone": "gone",
         "d_running": "pid {pid}, {kind}, in {cwd}{since}",
         "d_since": ", since {when}",
+        "d_handoff": "Handoff",
+        "d_handoff_status": "Status",
+        "d_handoff_done": "Done",
+        "d_older_notes": "{count} older",
+        "d_more_items": "and {count} more",
         "ts_custom": "named by you",
         "ts_agent": "agent name",
         "ts_ai": "generated title",
@@ -285,6 +291,7 @@ MSG = {
         "f_last_prompt": "Ultimo prompt",
         "f_stub": "Vazia",
         "f_history_only": "So historico",
+        "f_handoffs": "Notas de handoff",
         "f_running": "Ativa",
         "view_you": "Voce",
         "view_claude": "Claude",
@@ -306,6 +313,11 @@ MSG = {
         "d_other_cwds": "Outros diretorios",
         "d_gone": "nao existe mais",
         "d_running": "pid {pid}, {kind}, em {cwd}{since}",
+        "d_handoff": "Handoff",
+        "d_handoff_status": "Status",
+        "d_handoff_done": "Feito",
+        "d_older_notes": "mais {count} antigas",
+        "d_more_items": "e mais {count}",
         "d_since": ", desde {when}",
         "ts_custom": "nome dado por voce",
         "ts_agent": "nome do agente",
@@ -500,6 +512,11 @@ def clean_text(text: str, limit: int) -> str:
 
 MAX_FILES = 200  # files kept per session (first seen first)
 SUBAGENT_TOOLS = ("Agent", "Task")  # the tool_use names that start a subagent
+MAX_HANDOFFS = 20  # handoff notes kept per session (first written first)
+# A note of housekeeping's handoff is `<yyyy-mm-dd>-<hhmmss>[-<n>][_<session>].md`; its `write` prints where it saved
+# it, as `note saved to <path>` (pt-BR `nota gravada em <path>`) or as `"path": "<path>"` with --json
+HANDOFF_NAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2}-\d{6})(?:-(\d+))?(?:_[a-z0-9.-]+)?\.md")
+HANDOFF_SAVED_RE = re.compile(r'^(?:note saved to|nota gravada em) (/.+\.md)[ \t\r]*$|"path": "(/[^"\n]+\.md)"', re.M)
 
 
 def encode_dir(cwd: str) -> str:
@@ -529,9 +546,9 @@ class MetaBuilder:
     """The facts about one session, built record by record. `state()` is plain JSON (the index keeps it) and
     `from_state()` continues from it, so a transcript that grew is read from the byte where it stopped.
 
-    Display text (titles, branches, files, tool names) goes through safe(); the working directories and the
-    artifact URLs are kept exactly as written because something acts on them (`cd`, opening a link), so every
-    reader of those two must treat them as untrusted."""
+    Display text (titles, branches, files, tool names) goes through safe(); the working directories, the
+    artifact URLs and the paths of the handoff notes are kept exactly as written because something acts on them
+    (`cd`, opening a link, reading a note), so every reader of those three must treat them as untrusted."""
 
     def __init__(self, key: str, sid: str, folder: str):
         self.s = {
@@ -540,7 +557,7 @@ class MetaBuilder:
             "cwds": [], "branch": None, "branches": [], "first_ts": None, "last_ts": None,
             "messages": 0, "prompts": 0, "replies": 0, "subagents": 0,
             "version": None, "entrypoint": None, "permission_mode": None, "mode": None, "cost": None,
-            "files": [], "prs": [], "artifacts": [], "continued_in": None, "tools": [],
+            "files": [], "prs": [], "artifacts": [], "continued_in": None, "tools": [], "handoffs": [],
         }
 
     @classmethod
@@ -643,11 +660,29 @@ class MetaBuilder:
                 s["last_prompt"] = clean_text(text, 1000)
                 if s["first_prompt"] is None:
                     s["first_prompt"] = s["last_prompt"]
+            for block in content_blocks(record):
+                if block.get("type") == "tool_result":  # an error too: `write` exits 1 on an unverified citation
+                    self._handoffs(_result_text(block))
             return
         blocks = content_blocks(record)
         if any(b.get("type") == "text" for b in blocks):
             s["replies"] += 1
         s["subagents"] += sum(1 for b in blocks if b.get("type") == "tool_use" and b.get("name") in SUBAGENT_TOOLS)
+
+    def _handoffs(self, text: str) -> None:
+        """The handoff notes a tool result says were saved. The path is kept exactly as printed, like a working
+        directory, because it is opened later: every reader must treat it as untrusted."""
+        if "saved to " not in text and "gravada em " not in text and '"path"' not in text:
+            return  # cheap filter: most tool results are long and none of these
+        for m in HANDOFF_SAVED_RE.finditer(text):
+            path = m.group(1)
+            if path is None:
+                try:
+                    path = json.loads('"%s"' % m.group(2))
+                except (ValueError, RecursionError):
+                    continue
+            if isinstance(path, str) and len(path) <= 4096 and HANDOFF_NAME_RE.fullmatch(path.rpartition("/")[2]):
+                _add(self.s["handoffs"], path, MAX_HANDOFFS)
 
     # -- reading
 
@@ -672,7 +707,7 @@ class MetaBuilder:
             "version": s["version"], "entrypoint": s["entrypoint"],
             "permission_mode": s["permission_mode"] or s["mode"], "cost": copy.deepcopy(s["cost"]),
             "files": list(s["files"]), "prs": list(s["prs"]), "artifacts": copy.deepcopy(s["artifacts"]),
-            "continued_in": s["continued_in"], "tools": list(s["tools"]),
+            "continued_in": s["continued_in"], "tools": list(s["tools"]), "handoffs": list(s["handoffs"]),
             "first_prompt": s["first_prompt"], "last_prompt": s["last_prompt"],
             "stub": s["messages"] == 0, "history_only": False,
         }
@@ -1947,6 +1982,109 @@ def first_line_of(lines: list, message_index: int) -> int:
     return max(len(lines) - 1, 0)
 
 
+# ---------------------------------------------------------------- handoff notes
+
+MAX_HANDOFF_BYTES = 1 << 20  # a note bigger than this is not read
+MAX_HANDOFF_ITEMS = 12  # items of "What was done" shown
+HANDOFF_DONE = ("what was done", "o que foi feito")  # that section's heading, in the two languages of a note
+_HANDOFF_DATA_RE = re.compile(r"<!-- handoff:data (\{.*\}) -->\s*\Z", re.S)
+_HANDOFF_STATUS_RE = re.compile(r"^\|[ \t]*status[ \t]*\|[ \t]*(.*?)[ \t]*\|[ \t]*$", re.I)
+_HEADING_RE = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t]*$")
+_ITEM_RE = re.compile(r"^(?:[-*+]|\d+[.)])[ \t]+")
+_CITATION_RE = re.compile(r"`(?:commit|branch|file):([^`\n]+)`")
+
+
+def read_handoff(path: str) -> Optional[str]:
+    """The text of a handoff note, or None when it is gone, not a regular file, bigger than MAX_HANDOFF_BYTES or
+    unreadable. The path comes from a transcript: it is only read (non-blocking, so a FIFO cannot hang the
+    screen), and its text is data."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError, TypeError):
+        return None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_HANDOFF_BYTES:
+                return None
+            return fh.read(MAX_HANDOFF_BYTES + 1).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _handoff_item(text: str) -> str:
+    """One item as plain text: a typed citation (`commit:abc`) shows its value, other backticks and bold marks go."""
+    return clean_text(_CITATION_RE.sub(r"\1", text).replace("`", "").replace("**", ""), MAX_DETAIL_VALUE)
+
+
+def handoff_summary(text: str) -> dict:
+    """The summary of a note: {"status": the `Status` metainfo row or None, "done": the items of the "What was
+    done" section (pt-BR "O que foi feito"), "done_more": how many items were left out}. The Status comes from
+    the note's data block, else from its header table (a note written before the data block kept the header)."""
+    status = None
+    m = _HANDOFF_DATA_RE.search(text)
+    body = text[:m.start()] if m else text
+    if m:
+        try:
+            data = json.loads(m.group(1))
+        except (ValueError, RecursionError):
+            data = None
+        rows = data.get("meta") if isinstance(data, dict) else None
+        for row in rows if isinstance(rows, list) else ():
+            if (isinstance(row, list) and len(row) == 2 and all(isinstance(x, str) for x in row)
+                    and row[0].strip().lower() == "status"):
+                status = row[1]
+                break
+    items, inside, blank = [], False, True
+    for line in body.splitlines():
+        heading = _HEADING_RE.match(line)
+        if heading:
+            inside = heading.group(1).lower() in HANDOFF_DONE
+            continue
+        if status is None:
+            row = _HANDOFF_STATUS_RE.match(line)
+            if row:
+                status = row.group(1).replace("\\|", "|")
+        if not inside:
+            continue
+        line = line.strip()
+        if not line:
+            blank = True
+            continue
+        if _ITEM_RE.match(line) or blank or not items:
+            items.append(_ITEM_RE.sub("", line, count=1))
+        else:  # a continuation line of the item above
+            items[-1] += " " + line
+        blank = False
+    done = [t for t in (_handoff_item(i) for i in items) if t]
+    return {"status": _handoff_item(status) if status else None, "done": done[:MAX_HANDOFF_ITEMS],
+            "done_more": max(len(done) - MAX_HANDOFF_ITEMS, 0)}
+
+
+def _note_order(path: str) -> tuple:
+    """Newest last: the time in the file name, then the collision number (1 is written without `-1`)."""
+    m = HANDOFF_NAME_RE.fullmatch(path.rpartition("/")[2])
+    return (m.group(1), int(m.group(2) or 1)) if m else ("", 0)
+
+
+def handoff_info(paths, read=read_handoff) -> Optional[dict]:
+    """What the detail panel shows of the handoff notes a session wrote: the newest one that can still be read,
+    as {"name": its file name, "older": how many other notes the session wrote, "gone": True when none can be
+    read (then "name" is the newest), plus handoff_summary()}. None when the session wrote no note."""
+    notes = [p for p in paths if isinstance(p, str) and p] if isinstance(paths, list) else []
+    if not notes:
+        return None
+    notes.sort(key=_note_order, reverse=True)
+    info = {"name": notes[0].rpartition("/")[2], "older": len(notes) - 1, "gone": True, "status": None, "done": [],
+            "done_more": 0}
+    for path in notes:
+        text = read(path)
+        if text is not None:
+            info.update(handoff_summary(text), name=path.rpartition("/")[2], gone=False)
+            break
+    return info
+
+
 # ---------------------------------------------------------------- presentation
 
 MAX_SNIPPET_ROW = 300  # characters of a snippet row (the markers do not count)
@@ -2123,11 +2261,12 @@ def _duration(seconds: float) -> str:
     return "%dm" % minutes
 
 
-def detail_rows(meta: dict, run, now: datetime, lang: str, isdir=os.path.isdir) -> list:
+def detail_rows(meta: dict, run, now: datetime, lang: str, isdir=os.path.isdir, handoff: Optional[dict] = None) -> list:
     """The right panel: (label, value) for every non-empty field of the meta, in the order a person asks
     about it. `run` is the session's RunInfo when it is open now, RUNNING_UNKNOWN when that cannot be told, else
-    None; the Running row says yes (with where and since when), unknown or no. Every string has passed safe()
-    (a working directory and an artifact URL are raw in the meta), and a long value is cut."""
+    None; the Running row says yes (with where and since when), unknown or no. `handoff` is handoff_info() of
+    the session's notes: the note, its Status and what was done follow the period. Every string has passed
+    safe() (a working directory and an artifact URL are raw in the meta), and a long value is cut."""
     rows: list = []
 
     def one(value, limit=MAX_DETAIL_VALUE):
@@ -2170,6 +2309,16 @@ def detail_rows(meta: dict, run, now: datetime, lang: str, isdir=os.path.isdir) 
         add("d_active", "%s -> %s (%s)" % (_stamp(first, now), _stamp(last, now), _duration(last - first)))
     elif first is not None or last is not None:
         add("d_active", _stamp(first if first is not None else last, now))
+    if handoff:
+        notes = [_msg(lang, "d_gone")] if handoff.get("gone") else []
+        if handoff.get("older"):
+            notes.append(_msg(lang, "d_older_notes").format(count=handoff["older"]))
+        add("d_handoff", one(handoff.get("name") or "", 200) + (" (%s)" % ", ".join(notes) if notes else ""))
+        add("d_handoff_status", one(handoff.get("status") or ""))
+        for k, item in enumerate(handoff.get("done") or []):
+            rows.append((_msg(lang, "d_handoff_done") if k == 0 else "", one(item)))
+        if handoff.get("done_more"):
+            rows.append(("", _msg(lang, "d_more_items").format(count=handoff["done_more"])))
     for name in ("prompts", "replies", "subagents"):
         add("f_" + name, one(meta.get(name) or ""))
     add("f_version", text_of("version"))
@@ -2616,6 +2765,7 @@ class App:
         self.indexing = ""
         self.rebuilt = False  # a damaged index is rebuilt once per run; after that, damage is only said
         self.running = running_sessions(self.cdir)
+        self.handoffs: dict = {}  # handoff_info() per list of note paths: a note is never rewritten
         self.scr = None
         self.enc = "utf-8"
         self.attr: dict = {}
@@ -2894,7 +3044,7 @@ class App:
         sid = str(hit.meta.get("id")).lower()
         run = self.running.get(sid)  # running_sessions: absent when not open, None when that cannot be told
         run = run if isinstance(run, RunInfo) else RUNNING_UNKNOWN if sid in self.running else None
-        rows = detail_rows(hit.meta, run, now, self.lang)
+        rows = detail_rows(hit.meta, run, now, self.lang, handoff=self.handoff_of(hit.meta))
         if hit.meta.get("history_only"):
             rows.append((self.t("f_history_only"), self.t("r_history_only")))
         if hit.also:
@@ -2907,6 +3057,18 @@ class App:
             for k, piece in enumerate(pieces[:DETAIL_LINES]):
                 out.append((label if k == 0 else "", piece, label_w))
         return out
+
+    def handoff_of(self, meta: dict) -> Optional[dict]:
+        """handoff_info() of a session's notes, read once per list of notes (the list grows when the index sees a
+        new note). A note that could not be read is asked again, since it may only have been away for a moment."""
+        paths = meta.get("handoffs")
+        key = tuple(p for p in paths if isinstance(p, str)) if isinstance(paths, list) else ()
+        if not key:
+            return None
+        info = self.handoffs.get(key)
+        if info is None or info["gone"]:
+            info = self.handoffs[key] = handoff_info(list(key))
+        return info
 
     def draw_detail(self, x: int, width: int, height: int) -> None:
         c = self.c
@@ -3377,8 +3539,8 @@ JSON_SNIPPET = 200  # characters of the snippet in the JSON output
 JSON_ITEMS = 50  # items of a list in the JSON output of `show`
 SHOW_FIELDS = ("title", "title_source", "id", "key", "folder", "inner_ids", "home", "cwds", "branch", "branches",
                "first_ts", "last_ts", "prompts", "replies", "subagents", "version", "entrypoint", "permission_mode",
-               "cost", "files", "prs", "artifacts", "continued_in", "tools", "first_prompt", "last_prompt", "stub",
-               "history_only")  # the meta fields `show` prints (each has an `f_<name>` label in MSG), in this order
+               "cost", "files", "prs", "artifacts", "handoffs", "continued_in", "tools", "first_prompt", "last_prompt",
+               "stub", "history_only")  # the meta fields `show` prints (each has an `f_<name>` label in MSG), in this order
 ID_RE = re.compile(r"[0-9a-fA-F-]{8,36}")
 
 
