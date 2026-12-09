@@ -83,7 +83,7 @@ Each kept item becomes one line `U: …` or `A: …` (whitespace runs collapsed,
 
 ### 3. Cut
 
-Budget: **300,000 characters** (about 80K tokens, below Haiku 5.5's 100K price step). Under the budget, everything goes. Over it, keep the first 20% and the last 80% of the budget, cut at item boundaries, with one marker line between them (`[... N items cut ...]`). Measured sessions never reach the budget; it is a guard.
+Budget: **220,000 characters** (below Haiku 5.5's 100K price step; the spike measured about 2.5 characters per token on Portuguese text, so the first estimate of 300,000 was 119K tokens). Under the budget, everything goes. Over it, keep the first 20% and the last 80% of the budget, cut at item boundaries, with one marker line between them (`[... N items cut ...]`). Measured sessions never reach the budget; it is a guard.
 
 ### 4. Language
 
@@ -154,3 +154,12 @@ housekeeping **0.6.0**: every script's `VERSION`, `CHANGELOG.md` entry, `plugins
 - The wording of the fixed system prompt (within the rules above).
 - How the trailing `/tweet` invocation is detected in a record (command name in `<command-name>`, or a `Skill` tool call whose skill is `tweet`).
 - The `MSG` wording.
+
+## Spike results (2026-12-09, claude 2.1.340, OAuth login, no API key)
+
+1. **The call works with the OAuth login**: `claude -p --model haiku --tools "" --no-session-persistence --output-format json --strict-mcp-config --disable-slash-commands --settings '{"disableAllHooks": true}' --system-prompt …`, conversation on stdin, run with `ITERM_SESSION_ID`, `TERM_SESSION_ID` and `CLAUDE_CODE_SESSION_ID` removed. About 5 s for a tiny input, 7.3 s for 300,000 characters (119K tokens). `TIMEOUT = 120` is ample.
+2. **Model proof field**: `modelUsage`, a dict keyed by model id (`{"claude-haiku-5-5": {...}}`); the text is `result`; success is `"type": "result"`, `"subtype": "success"`, `"is_error": false`.
+3. **Hooks**: `--settings '{"disableAllHooks": true}'` turns them off and keeps the login. Control run: without it, a question about a `<reply-header>` tag got `🕐 13:56` (header-footer's hook fired); with it, `NONE`. No change in `~/.claude/tab-keeper/live/`. `--setting-sources ""` is not needed, so the script does not read `availableModels` itself.
+4. **No traces**: after four runs from one fixed directory, `~/.claude/projects/` kept 104 folders and `~/.claude.json` kept 125 project entries, none for the directory.
+5. **The global `~/.claude/CLAUDE.md` reaches Haiku** (it quoted the reply-header and Jira rules verbatim). Known limit, as decided: written in the README; the system prompt tells Haiku to follow only the summary rules.
+6. **Budget**: 300,000 characters of filtered Portuguese text were 119K input tokens, above the 100K price step; the budget becomes 220,000 characters.

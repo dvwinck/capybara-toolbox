@@ -17,7 +17,7 @@
 - Standalone: no import from sibling scripts; helpers are duplicated on purpose (`env_lang`, `pick_lang`, `use_lang`, `say` pattern from `handoff.py`).
 - CLI messages live in `MSG = {"en": {...}, "pt-BR": {...}}`, both plain ASCII, same keys and placeholders; language = `--lang`, then `CAPYBARA_LANG`, then `en`; only `main()` sets it and puts it back.
 - Every path honours `CLAUDE_CONFIG_DIR` (else `~/.claude`). The tool writes only `<config dir>/tweet/cwd/` (folder `0700`). It never writes into `projects/` or the repository.
-- Constants (spec values): `LIMIT = 280` (code points), `BUDGET = 300_000` characters, `HEAD_SHARE = 0.2`, `TIMEOUT = 120` seconds, `LANG_RATIO = 1.5`, `LANG_MIN = 20`.
+- Constants (spec values): `LIMIT = 280` (code points), `BUDGET = 220_000` characters (spike ruling), `HEAD_SHARE = 0.2`, `TIMEOUT = 120` seconds, `LANG_RATIO = 1.5`, `LANG_MIN = 20`.
 - Exit codes: 0 tweet printed; 1 tweet printed but over `LIMIT` after the retry; 2 error.
 - The suite never runs `claude`: the runner is injected.
 
@@ -130,7 +130,7 @@
   - `test_claude_missing_and_timeout_are_errors` (Review Focus 5): runner raising `FileNotFoundError` and `subprocess.TimeoutExpired` → `TweetError`, messages from `MSG`.
   - `test_the_system_prompt_names_the_language_or_the_dominant_one`: `"pt-BR"` → contains `Brazilian Portuguese`; `None` → contains `language that dominates the conversation`; all contain `280`.
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3:** Implement. `claude` resolved with `shutil.which("claude")` when not given (missing → `TweetError`). Model proof: every id in the models list must contain `haiku`; an empty list is an error too. **Only if the spike settled on `--setting-sources ""`**: also read `availableModels` from `<config dir>/settings.json` and, when it is a list without an entry containing `haiku`, raise `TweetError` before calling (test `test_a_settings_list_without_haiku_is_an_error_before_the_call`).
+- [ ] **Step 3:** Implement. `claude` resolved with `shutil.which("claude")` when not given (missing → `TweetError`). Model proof: every id in the models list must contain `haiku`; an empty list is an error too. (The spike settled on `disableAllHooks`, so no `availableModels` check.) `NO_HOOKS = ["--settings", '{"disableAllHooks": true}']`, `MODELS_FIELD = "modelUsage"`.
 - [ ] **Step 4:** Run → PASS.
 - [ ] **Step 5: Commit** `feat(tweet): Haiku call with model proof`.
 
