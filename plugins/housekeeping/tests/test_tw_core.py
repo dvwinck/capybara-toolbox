@@ -83,5 +83,70 @@ class FilterTest(unittest.TestCase):
         self.assertEqual(tw.filter_records(lines), [Item("U", "a")])
 
 
+def line_len(item):
+    return len(f"{item.role}: {item.text}") + 1  # one rendered line and its newline
+
+
+class CutTest(unittest.TestCase):
+    def items(self, n, size=100):
+        return [Item("U" if i % 2 == 0 else "A", f"{i:03d}" + "x" * (size - 7)) for i in range(n)]  # 100 chars a line
+
+    def test_under_the_budget_nothing_is_cut(self):
+        items = self.items(10)
+        self.assertEqual(tw.cut(items, 10_000), (items, [], 0))
+        self.assertEqual(tw.render(items), "\n".join(f"{i.role}: {i.text}" for i in items))
+
+    def test_over_the_budget_keeps_the_first_fifth_and_the_last_four_fifths(self):
+        items = self.items(100)
+        head, tail, n_cut = tw.cut(items, 2_000)
+        self.assertTrue(head and tail)
+        self.assertLessEqual(sum(map(line_len, head)), 400)
+        self.assertLessEqual(sum(map(line_len, tail)), 1_600)
+        self.assertEqual(head, items[:len(head)])
+        self.assertEqual(tail, items[100 - len(tail):])
+        self.assertEqual(len(head) + len(tail) + n_cut, 100)
+        out = tw.render(head, tail, n_cut)
+        self.assertEqual(out.count(f"[... {n_cut} items cut ...]"), 1)
+        self.assertLessEqual(len(out), 2_000 + 40)
+
+    def test_a_single_item_longer_than_the_budget_is_kept_in_the_tail_truncated_to_it(self):
+        head, tail, n_cut = tw.cut([Item("U", "y" * 5_000)], 1_000)
+        self.assertEqual((head, n_cut), ([], 0))
+        self.assertEqual(len(tail), 1)
+        self.assertLessEqual(line_len(tail[0]), 800)
+        self.assertTrue(tail[0].text.startswith("yyy"))
+
+
+PT = ["Vamos corrigir o bug do login que aparece quando o usuario nao tem senha",
+      "Isso esta certo, mas eu acho que a tela ainda precisa de um ajuste para o celular",
+      "Pode rodar os testes e depois fazer o commit na branch, por favor, porque eu preciso disso hoje",
+      "Sim, pode seguir com essa ideia, e tambem atualize a documentacao em portugues quando terminar"]
+EN = ["Let's fix the login bug that shows up when the user has no password",
+      "That is right, but I think the screen still needs a tweak for the phone",
+      "Please run the tests and then commit on the branch, because I need this today",
+      "Yes, go ahead with that idea, and also update the docs in English when you are done"]
+
+
+class TweetLanguageTest(unittest.TestCase):
+    def test_portuguese_prompts_give_pt_BR(self):
+        self.assertEqual(tw.tweet_language([Item("U", t) for t in PT]), "pt-BR")
+
+    def test_english_prompts_give_en(self):
+        self.assertEqual(tw.tweet_language([Item("U", t) for t in EN]), "en")
+
+    def test_accents_count_as_the_plain_letters(self):
+        accented = [t.replace("nao", "não").replace("esta", "está").replace("tambem", "também") for t in PT]
+        self.assertEqual(tw.tweet_language([Item("U", t) for t in accented]), "pt-BR")
+
+    def test_mixed_or_short_prompts_give_None(self):
+        self.assertIsNone(tw.tweet_language([Item("U", t) for t in PT[:2] + EN[:2]]))
+        self.assertIsNone(tw.tweet_language([Item("U", "corrige o bug")]))
+        self.assertIsNone(tw.tweet_language([]))
+
+    def test_only_user_prompts_count(self):
+        items = [Item("U", t) for t in PT] + [Item("A", " ".join(EN * 5))]
+        self.assertEqual(tw.tweet_language(items), "pt-BR")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from collections import namedtuple
 from pathlib import Path
 from typing import Iterable, Optional
@@ -209,3 +210,78 @@ def filter_records(lines: Iterable[str]) -> list:
         elif record.get("type") == "assistant" and _main_chain(record):
             items += _answer_items(record)
     return items
+
+
+# ---------------------------------------------------------------- cut
+
+def _line(item: Item) -> str:
+    return f"{item.role}: {item.text}"
+
+
+def _cost(item: Item) -> int:
+    return len(_line(item)) + 1  # the line and its newline
+
+
+def cut(items: list, budget: int = BUDGET) -> tuple:
+    """(head, tail, number of items left out). Under the budget, everything is the head. Over it, the head is the
+    longest run from the start within HEAD_SHARE of the budget (the goal) and the tail the longest run from the end
+    within the rest (the outcome), whole items only; a last item longer than the whole tail share is kept alone,
+    cut to fit, so one huge prompt never leaves nothing to summarize."""
+    if sum(map(_cost, items)) <= budget:
+        return list(items), [], 0
+    head_budget = int(budget * HEAD_SHARE)
+    tail_budget = budget - head_budget
+    head, used = [], 0
+    for item in items:
+        if used + _cost(item) > head_budget:
+            break
+        head.append(item)
+        used += _cost(item)
+    tail, used = [], 0
+    for item in reversed(items[len(head):]):
+        if used + _cost(item) > tail_budget:
+            break
+        tail.insert(0, item)
+        used += _cost(item)
+    if not tail and len(items) > len(head):
+        last = items[-1]
+        room = tail_budget - len(_line(Item(last.role, ""))) - 2  # the prefix, the ellipsis and the newline
+        tail = [Item(last.role, last.text[:max(room, 0)] + "\u2026")]
+    return head, tail, len(items) - len(head) - len(tail)
+
+
+def render(head: list, tail: list = (), n_cut: int = 0) -> str:
+    """One `U: ...` or `A: ...` line per item, with one marker line where items were left out."""
+    lines = [_line(i) for i in head]
+    if n_cut:
+        lines.append(f"[... {n_cut} items cut ...]")
+    return "\n".join(lines + [_line(i) for i in tail])
+
+
+# ---------------------------------------------------------------- tweet language
+
+PT_WORDS = frozenset(
+    "que de nao um uma para pra com por mais mas isso esse essa este esta eu voce ele ela sao tem ja tambem ainda "
+    "quando onde porque entao vamos sim fazer agora aqui ao dos das na nas nos da o os e em pode depois seu sua "
+    "como foi ser ter muito".split())
+EN_WORDS = frozenset(
+    "the and is are was were this that with for you what which it of to in on not have has be can should would "
+    "will from there they an at by if then please how why when but i also yes because still we my your just now "
+    "does".split())  # words both languages use ("a", "no", "do", "as", "me", "so") are in neither
+
+
+def _fold(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c))
+
+
+def tweet_language(items: list) -> Optional[str]:
+    """"pt-BR" or "en" when the function words of the user prompts (the user's language is the session's) clearly
+    favour one, else None (Haiku is then asked for the dominant language)."""
+    words = re.findall(r"[a-z]+", _fold(" ".join(i.text for i in items if i.role == "U")))
+    pt = sum(w in PT_WORDS for w in words)
+    en = sum(w in EN_WORDS for w in words)
+    if pt >= LANG_MIN and pt >= LANG_RATIO * en:
+        return "pt-BR"
+    if en >= LANG_MIN and en >= LANG_RATIO * pt:
+        return "en"
+    return None
