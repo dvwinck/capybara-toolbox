@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# tweet 0.5.1 - resume a sessao atual do Claude Code em ate 280 caracteres, escrito sempre pelo Haiku (somente stdlib)
+# tweet 0.6.0 - resume a sessao atual do Claude Code em ate 280 caracteres, escrito sempre pelo Haiku (somente stdlib)
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Diogo Winck
 #
@@ -28,7 +28,7 @@ from typing import Iterable, Optional
 
 # ---------------------------------------------------------------- constants and MSG
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 LIMIT = 280  # code points of the tweet
 BUDGET = 220_000  # characters of filtered conversation sent to Haiku (below its 100K-token price step)
 HEAD_SHARE = 0.2  # of the budget kept from the start of the session when it is cut; the rest is its end
