@@ -181,7 +181,8 @@ class HaikuCallTest(unittest.TestCase):
         self.assertIn("Not logged in", str(err.exception))
 
     def test_claude_missing_and_timeout_are_errors(self):
-        for exc in (FileNotFoundError("claude"), subprocess.TimeoutExpired("claude", 120)):
+        for exc in (FileNotFoundError("claude"), subprocess.TimeoutExpired("claude", 120), PermissionError("claude"),
+                    OSError(8, "Exec format error")):
             with self.subTest(exc=type(exc).__name__), self.assertRaises(tw.TweetError):
                 self.call(FakeRunner(exc))
         with self.assertRaises(tw.TweetError):
@@ -222,7 +223,7 @@ class CleanAndRetryTest(unittest.TestCase):
         self.assertEqual(tw.summarize("U: a", None, call=call), ("y" * 290, False, ["claude-haiku-5-5"]))
 
     def test_an_empty_answer_is_an_error(self):
-        for empty in ("", '""', "  \n "):
+        for empty in ("", '""', "  \n ", '"', "\u201c\u201d\u201c", "' '"):
             with self.subTest(empty=empty), self.assertRaises(tw.TweetError):
                 tw.summarize("U: a", "en", call=self.fake_call(empty)[0])
 
@@ -298,6 +299,13 @@ class MainTest(unittest.TestCase):
         code, out, err, runner = self.run_main()
         self.assertEqual((code, out, runner.calls), (2, "", []))
         self.assertTrue(err)
+
+    def test_a_plain_request_on_the_first_turn_is_exit_2_and_calls_nothing(self):
+        skill = jline({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t", "name": "Skill", "input": {"skill": "housekeeping:tweet"}}]}})
+        self.write([user("resume a sessao num tweet"), skill])
+        code, out, err, runner = self.run_main()
+        self.assertEqual((code, out, runner.calls), (2, "", []))
 
     def test_no_session_id_is_exit_2(self):
         del os.environ["CLAUDE_CODE_SESSION_ID"]

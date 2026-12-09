@@ -146,6 +146,7 @@ _UNSAFE_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\
 _ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 _NAME_RE = re.compile(r"<command-name>\s*(/[^<\s]+)\s*</command-name>")
 INVOCATIONS = ("/tweet", "/housekeeping:tweet")  # the command names that start this skill
+_PASTED_RE = re.compile(r"<pasted_content[^>]*>(.*?)</pasted_content[^>]*>", re.S)  # a paste: the user's own text
 _INTERRUPTED_RE = re.compile(r"\[Request interrupted by user[^\]]*\]")  # Claude Code's marker, not a prompt
 
 
@@ -179,11 +180,12 @@ def _raw_prompt(record: dict) -> Optional[str]:
 
 
 def prompt_of(record: dict) -> Optional[str]:
-    """The text of a real prompt: a slash command gives its args (none: no prompt), any other text that starts
-    with `<` (a hook or command echo) is no prompt."""
+    """The text of a real prompt: pasted text is unwrapped and kept, a slash command gives its args (none: no
+    prompt), and any other text that starts with `<` (a hook or command echo) is no prompt."""
     raw = _raw_prompt(record)
     if raw is None:
         return None
+    raw = _PASTED_RE.sub(lambda m: m.group(1), raw).strip()
     if raw.startswith("<"):
         args = _ARGS_RE.search(raw)
         raw = args.group(1).strip() if args else ""
@@ -220,10 +222,33 @@ def _answer_items(record: dict) -> list:
     return items
 
 
+def _did_work(records: list) -> bool:
+    """Whether these answers called a tool other than Skill (the turn did some work before asking for a tweet)."""
+    return any(b.get("type") == "tool_use" and b.get("name") != "Skill"
+               for r in records if r.get("type") == "assistant" for b in blocks(r))
+
+
+def _cut_point(records: list) -> tuple:
+    """(index where the conversation stops, whether the invoking answer's text before the Skill call is kept).
+    The cut is the last invocation of this skill that no real prompt follows (a past session that ran /tweet
+    midway keeps its later work). When Claude invoked it (a Skill call) right after a plain-words request, with no
+    other tool call in between, that whole turn is the request for the tweet and is left out too."""
+    real = [i for i, r in enumerate(records) if prompt_of(r) is not None and not _is_invocation(r)]
+    last = max((i for i, r in enumerate(records) if _is_invocation(r)), default=None)
+    if last is None or (real and real[-1] > last):
+        return len(records), False
+    if records[last].get("type") != "assistant":
+        return last, False
+    start = max((i for i in real if i < last), default=None)
+    if start is not None and not _did_work(records[start + 1:last + 1]):
+        return start, False
+    return last, True
+
+
 def filter_records(lines: Iterable[str]) -> list:
-    """The conversation of a transcript: each real prompt and the text of each answer, in order, up to the last
-    invocation of this skill. Thinking, tool calls and results, attachments, meta, sidechain and compact-summary
-    records, and lines that are not a JSON object (a half-written last line) are left out."""
+    """The conversation of a transcript: each real prompt and the text of each answer, in order, up to the request
+    for this tweet (see _cut_point). Thinking, tool calls and results, attachments, meta, sidechain and
+    compact-summary records, and lines that are not a JSON object (a half-written last line) are left out."""
     records = []
     for line in lines:
         try:
@@ -232,18 +257,16 @@ def filter_records(lines: Iterable[str]) -> list:
             continue
         if isinstance(record, dict):
             records.append(record)
-    last = max((i for i, r in enumerate(records) if _is_invocation(r)), default=None)
+    stop, keep_last_text = _cut_point(records)
     items = []
-    for i, record in enumerate(records[:None if last is None else last + 1]):
-        if i == last:
-            if record.get("type") == "assistant":
-                items += _answer_items(record)  # the text before the Skill call in the same answer
-            break
+    for record in records[:stop]:
         text = prompt_of(record)
         if text is not None:
             items.append(Item("U", text))
         elif record.get("type") == "assistant" and _main_chain(record):
             items += _answer_items(record)
+    if keep_last_text:
+        items += _answer_items(records[stop])  # the text before the Skill call in the same answer
     return items
 
 
@@ -393,6 +416,8 @@ def call_haiku(conversation: str, system: str, runner=subprocess.run, claude: Op
         raise TweetError(say("no_claude")) from None
     except subprocess.TimeoutExpired:
         raise TweetError(say("timeout", s=TIMEOUT)) from None
+    except OSError as exc:  # not executable, a bad interpreter line...
+        raise TweetError(say("claude_failed", detail=exc)) from None
     if proc.returncode != 0:
         try:
             parse_result(proc.stdout or "")  # an error result says why (not logged in, a blocked model...)
@@ -412,6 +437,7 @@ def call_haiku(conversation: str, system: str, runner=subprocess.run, claude: Op
 # ---------------------------------------------------------------- validation
 
 QUOTES = {'"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019", "\u00ab": "\u00bb"}
+QUOTE_CHARS = frozenset("".join(k + v for k, v in QUOTES.items()))
 
 
 def clean_tweet(text: str) -> str:
@@ -420,6 +446,8 @@ def clean_tweet(text: str) -> str:
     text = " ".join(text.split())
     if len(text) >= 2 and QUOTES.get(text[0]) == text[-1] and text[0] not in text[1:-1] and text[-1] not in text[1:-1]:
         text = text[1:-1].strip()
+    if all(c in QUOTE_CHARS or c.isspace() for c in text):
+        return ""  # only quote marks: no tweet
     return text
 
 

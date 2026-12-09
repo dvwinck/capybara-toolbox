@@ -61,11 +61,27 @@ class FilterTest(unittest.TestCase):
                 lines = before + [command(name, ""), answer(tool_use("Bash", command="python3 tweet.py"))]
                 self.assertEqual(tw.filter_records(lines), [Item("U", "build it"), Item("A", "Built.")])
 
-    def test_a_skill_call_without_a_prompt_cuts_there_too(self):
+    def test_a_skill_call_after_work_cuts_there_and_keeps_the_turn(self):
         for skill in ("tweet", "housekeeping:tweet"):
             with self.subTest(skill=skill):
-                lines = [prompt("build it"), answer(text("Built."), tool_use("Skill", skill=skill)), answer(text("after"))]
+                lines = [prompt("build it"), answer(tool_use("Bash", command="make")), tool_result("ok"),
+                         answer(text("Built."), tool_use("Skill", skill=skill)), answer(text("after"))]
                 self.assertEqual(tw.filter_records(lines), [Item("U", "build it"), Item("A", "Built.")])
+
+    def test_a_skill_call_that_answers_a_plain_request_drops_that_turn(self):
+        lines = [prompt("build it"), answer(text("Built.")), prompt("resume a sessao num tweet"),
+                 answer(text("Vou resumir.")), answer(tool_use("Skill", skill="tweet"))]
+        self.assertEqual(tw.filter_records(lines), [Item("U", "build it"), Item("A", "Built.")])
+        self.assertEqual(tw.filter_records(lines[2:]), [])  # a first-turn request leaves nothing to summarize
+
+    def test_an_invocation_followed_by_real_prompts_cuts_nothing(self):
+        lines = [prompt("a"), command("/tweet", ""), answer(text("old tweet")), prompt("b"), answer(text("c"))]
+        self.assertEqual(tw.filter_records(lines), [Item("U", "a"), Item("A", "old tweet"), Item("U", "b"), Item("A", "c")])
+
+    def test_a_pasted_prompt_keeps_its_text(self):
+        whole = prompt('<pasted_content id="ab12">the spec text</pasted_content id="ab12">')
+        mixed = prompt('look at this <pasted_content id="1">x\ny</pasted_content id="1"> please')
+        self.assertEqual(tw.filter_records([whole, mixed]), [Item("U", "the spec text"), Item("U", "look at this x y please")])
 
     def test_only_the_last_invocation_cuts(self):
         lines = [prompt("a"), command("/tweet", ""), answer(text("old tweet")), prompt("b"), command("/tweet", "")]
