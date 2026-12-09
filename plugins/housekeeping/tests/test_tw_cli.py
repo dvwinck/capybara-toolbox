@@ -4,8 +4,10 @@ import os
 import re
 import stat
 import subprocess
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from helpers import load_tweet
@@ -13,7 +15,7 @@ from helpers import load_tweet
 tw = load_tweet()
 
 PLACEHOLDER = re.compile(r"\{(\w+)\}")
-TW_PRINTING = ("main", "run")
+TW_PRINTING = ("main", "run", "parser", "read_lines", "summarize", "call_haiku", "parse_result", "workdir", "find_transcript")
 TW_PT_WORDS = {"nao", "encontrado", "encontrada", "sessao", "transcricao", "invalido", "erro", "resposta", "vazia",
                "modelo", "caracteres", "tempo", "esgotado", "conversa", "nada", "resumir", "arquivo", "pasta", "limite",
                "acima", "respondeu", "esperado", "instalado"}
@@ -191,6 +193,139 @@ class HaikuCallTest(unittest.TestCase):
         self.assertIn("language that dominates the conversation", tw.system_prompt(None))
         for lang in ("pt-BR", "en", None):
             self.assertIn("280", tw.system_prompt(lang))
+
+
+class CleanAndRetryTest(unittest.TestCase):
+    def test_clean_strips_one_pair_of_quotes_and_newlines(self):
+        self.assertEqual(tw.clean_tweet('"a\nb"'), "a b")
+        self.assertEqual(tw.clean_tweet("\u201ca\u201d"), "a")
+        self.assertEqual(tw.clean_tweet("  plain  "), "plain")
+        self.assertEqual(tw.clean_tweet('"a" and "b"'), '"a" and "b"')
+
+    def fake_call(self, *answers):
+        calls = []
+
+        def call(conversation, system):
+            calls.append(system)
+            return answers[len(calls) - 1], ["claude-haiku-5-5"]
+        return call, calls
+
+    def test_a_long_answer_is_retried_once_with_its_length(self):
+        call, calls = self.fake_call("x" * 300, "y" * 200)
+        self.assertEqual(tw.summarize("U: a", "en", call=call), ("y" * 200, True, ["claude-haiku-5-5"]))
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("300", calls[0])
+        self.assertIn("300", calls[1])
+
+    def test_still_long_after_the_retry_is_returned_as_over_the_limit(self):
+        call, calls = self.fake_call("x" * 300, "y" * 290)
+        self.assertEqual(tw.summarize("U: a", None, call=call), ("y" * 290, False, ["claude-haiku-5-5"]))
+
+    def test_an_empty_answer_is_an_error(self):
+        for empty in ("", '""', "  \n "):
+            with self.subTest(empty=empty), self.assertRaises(tw.TweetError):
+                tw.summarize("U: a", "en", call=self.fake_call(empty)[0])
+
+
+def jline(record):
+    return json.dumps(record)
+
+
+def user(t):
+    return jline({"type": "user", "message": {"role": "user", "content": t}})
+
+
+def asst(t):
+    return jline({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": t}]}})
+
+
+TWEET_CMD = user("<command-message>tweet</command-message>\n<command-name>/tweet</command-name>\n<command-args></command-args>")
+
+
+class MainTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.config = Path(self.tmp.name)
+        os.environ["CLAUDE_CONFIG_DIR"] = self.tmp.name
+        os.environ["CLAUDE_CODE_SESSION_ID"] = SID
+        self.write([user("Corrige o bug do login"), asst("Corrigido, testes passam."), TWEET_CMD])
+
+    def tearDown(self):
+        for var in ("CLAUDE_CONFIG_DIR", "CLAUDE_CODE_SESSION_ID"):
+            os.environ.pop(var, None)
+        self.tmp.cleanup()
+
+    def write(self, lines):
+        path = self.config / "projects" / "p" / f"{SID}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def run_main(self, *argv, runner=None):
+        runner = runner or FakeRunner()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = tw.main(list(argv), runner=runner, which=lambda name: "/bin/claude")
+        return code, out.getvalue(), err.getvalue(), runner
+
+    def test_the_bare_output_is_only_the_tweet_and_a_newline(self):
+        code, out, err, runner = self.run_main()
+        self.assertEqual((code, out, err), (0, "Fixed the login bug; tests pass.\n", ""))
+        self.assertIn("U: Corrige o bug do login\nA: Corrigido, testes passam.", runner.calls[0]["input"])
+        self.assertNotIn("/tweet", runner.calls[0]["input"])
+
+    def test_json_has_the_spec_keys(self):
+        code, out, _, _ = self.run_main("--json")
+        data = json.loads(out)
+        self.assertEqual(set(data), {"tweet", "chars", "lang", "model", "session", "input_chars", "cut"})
+        self.assertEqual((data["chars"], data["model"], data["session"], data["cut"]), (32, "claude-haiku-5-5", SID, 0))
+        self.assertEqual(code, 0)
+
+    def test_still_long_after_the_retry_prints_it_and_exits_1(self):
+        code, out, err, runner = self.run_main(runner=FakeRunner(haiku_json(text="x" * 300)))
+        self.assertEqual((code, out), (1, "x" * 300 + "\n"))
+        self.assertIn("300", err)
+        self.assertEqual(len(runner.calls), 2)
+
+    def test_an_empty_answer_is_exit_2(self):
+        for empty in ("", '""'):
+            with self.subTest(empty=empty):
+                code, out, err, _ = self.run_main(runner=FakeRunner(haiku_json(text=empty)))
+                self.assertEqual((code, out), (2, ""))
+                self.assertTrue(err)
+
+    def test_no_conversation_is_exit_2_and_calls_nothing(self):
+        self.write([TWEET_CMD])
+        code, out, err, runner = self.run_main()
+        self.assertEqual((code, out, runner.calls), (2, "", []))
+        self.assertTrue(err)
+
+    def test_no_session_id_is_exit_2(self):
+        del os.environ["CLAUDE_CODE_SESSION_ID"]
+        code, _, err, runner = self.run_main()
+        self.assertEqual((code, runner.calls), (2, []))
+        self.assertIn("CLAUDE_CODE_SESSION_ID", err)
+
+    def test_session_flag_wins_over_the_variable(self):
+        os.environ["CLAUDE_CODE_SESSION_ID"] = "0f9e8d7c-0000-0000-0000-000000000000"
+        self.assertEqual(self.run_main("--session", SID)[0], 0)
+
+    def test_dry_run_prints_the_conversation_and_its_size_and_calls_nothing(self):
+        code, out, _, runner = self.run_main("--dry-run")
+        self.assertEqual((code, runner.calls), (0, []))
+        self.assertIn("U: Corrige o bug do login\nA: Corrigido, testes passam.", out)
+        self.assertIn("characters", out.splitlines()[0])
+
+    def test_messages_follow_lang_and_the_language_is_restored_after_main(self):
+        del os.environ["CLAUDE_CODE_SESSION_ID"]
+        _, _, err, _ = self.run_main("--lang", "pt-BR")
+        self.assertIn(tw.MSG["pt-BR"]["no_session"].split("{")[0][:20], err)
+        self.assertEqual(tw.CLI_LANG, "en")
+
+    def test_haiku_errors_are_exit_2_without_a_traceback(self):
+        code, out, err, _ = self.run_main(runner=FakeRunner(haiku_json(models=("claude-sonnet-5-5",))))
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("claude-sonnet-5-5", err)
+        self.assertNotIn("Traceback", err)
 
 
 if __name__ == "__main__":

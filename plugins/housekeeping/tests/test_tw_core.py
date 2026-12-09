@@ -75,6 +75,10 @@ class FilterTest(unittest.TestCase):
         lines = [prompt("a"), answer(tool_use("Skill", skill="handoff"), text("noted"))]
         self.assertEqual(tw.filter_records(lines), [Item("U", "a"), Item("A", "noted")])
 
+    def test_the_interruption_markers_are_not_prompts(self):
+        lines = [prompt("[Request interrupted by user]"), prompt("[Request interrupted by user for tool use]"), prompt("go")]
+        self.assertEqual(tw.filter_records(lines), [Item("U", "go")])
+
     def test_whitespace_is_collapsed_and_control_characters_replaced(self):
         self.assertEqual(tw.filter_records([prompt("a\n\n b\x1b[2J‮")]), [Item("U", "a b�[2J�")])
 

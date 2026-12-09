@@ -13,6 +13,7 @@
 # Saida: 0 tweet impresso, 1 tweet acima de 280 caracteres depois da segunda tentativa, 2 erro.
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import unicodedata
 from collections import namedtuple
+from functools import partial
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -52,6 +54,13 @@ MSG = {
         "not_haiku": "the answer came from {models}, not from Haiku; nothing is shown",
         "no_model": "the answer does not say which model wrote it; nothing is shown",
         "no_workdir": "cannot create the working folder {dir}: {detail}",
+        "no_session": "no session: pass --session ID or run it from Claude Code, which sets CLAUDE_CODE_SESSION_ID",
+        "nothing": "the session has nothing to summarize yet (no prompt or answer before the tweet request)",
+        "empty": "Haiku gave an empty answer",
+        "over_limit": "the tweet has {n} characters, over the limit of {limit}, even after a second try",
+        "dry_run": "{chars} characters, {items} items, {cut} cut; tweet language: {lang}",
+        "dominant": "the dominant one",
+        "no_read": "cannot read {path}: {detail}",
     },
     "pt-BR": {
         "bad_session": "nao e um id de sessao: {id}",
@@ -63,6 +72,13 @@ MSG = {
         "not_haiku": "a resposta veio de {models}, nao do Haiku; nada e mostrado",
         "no_model": "a resposta nao diz qual modelo a escreveu; nada e mostrado",
         "no_workdir": "nao consigo criar a pasta de trabalho {dir}: {detail}",
+        "no_session": "sem sessao: passe --session ID ou rode pelo Claude Code, que define CLAUDE_CODE_SESSION_ID",
+        "nothing": "a sessao ainda nao tem o que resumir (nenhum pedido ou resposta antes do pedido do tweet)",
+        "empty": "o Haiku deu uma resposta vazia",
+        "over_limit": "o tweet tem {n} caracteres, acima do limite de {limit}, mesmo depois da segunda tentativa",
+        "dry_run": "{chars} caracteres, {items} itens, {cut} cortados; idioma do tweet: {lang}",
+        "dominant": "o predominante",
+        "no_read": "nao consigo ler {path}: {detail}",
     },
 }
 
@@ -130,6 +146,7 @@ _UNSAFE_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\
 _ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 _NAME_RE = re.compile(r"<command-name>\s*(/[^<\s]+)\s*</command-name>")
 INVOCATIONS = ("/tweet", "/housekeeping:tweet")  # the command names that start this skill
+_INTERRUPTED_RE = re.compile(r"\[Request interrupted by user[^\]]*\]")  # Claude Code's marker, not a prompt
 
 
 def safe(text: str) -> str:
@@ -170,6 +187,8 @@ def prompt_of(record: dict) -> Optional[str]:
     if raw.startswith("<"):
         args = _ARGS_RE.search(raw)
         raw = args.group(1).strip() if args else ""
+    if _INTERRUPTED_RE.fullmatch(raw.strip()):
+        return None
     return safe(raw) or None
 
 
@@ -388,3 +407,101 @@ def call_haiku(conversation: str, system: str, runner=subprocess.run, claude: Op
     if others:
         raise TweetError(say("not_haiku", models=", ".join(others)))
     return text, models
+
+
+# ---------------------------------------------------------------- validation
+
+QUOTES = {'"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019", "\u00ab": "\u00bb"}
+
+
+def clean_tweet(text: str) -> str:
+    """The answer as one line: whitespace runs (newlines too) become one space, and one pair of quotes around the
+    whole text is removed when no other quote of that kind is inside."""
+    text = " ".join(text.split())
+    if len(text) >= 2 and QUOTES.get(text[0]) == text[-1] and text[0] not in text[1:-1] and text[-1] not in text[1:-1]:
+        text = text[1:-1].strip()
+    return text
+
+
+def summarize(conversation: str, lang: Optional[str], call=call_haiku) -> tuple:
+    """(tweet, within LIMIT, model ids). An answer over the limit gets one second try that says its length; an
+    empty answer is an error. `call(conversation, system)` returns (text, model ids)."""
+    system = system_prompt(lang)
+    text, models = call(conversation, system)
+    tweet = clean_tweet(text)
+    if len(tweet) > LIMIT:
+        retry = f"{system} Your last answer had {len(tweet)} characters; rewrite it in at most {LIMIT}."
+        text, models = call(conversation, retry)
+        tweet = clean_tweet(text)
+    if not tweet:
+        raise TweetError(say("empty"))
+    return tweet, len(tweet) <= LIMIT, models
+
+
+# ---------------------------------------------------------------- CLI
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="tweet.py", description="Summarize a Claude Code session in at most 280 "
+                                "characters, written by Haiku through a separate `claude -p` call.")
+    p.add_argument("--session", metavar="ID", help="the session to summarize (default: CLAUDE_CODE_SESSION_ID)")
+    p.add_argument("--json", action="store_true", help="one JSON object instead of the bare tweet")
+    p.add_argument("--dry-run", action="store_true", help="print what would go to Haiku and call nothing")
+    p.add_argument("--lang", choices=LANGS, help="language of the messages (default: CAPYBARA_LANG, then en)")
+    p.add_argument("--version", action="version", version=f"tweet {VERSION}")
+    return p
+
+
+def read_lines(path: Path) -> list:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.readlines()
+    except OSError as exc:
+        raise TweetError(say("no_read", path=path, detail=exc)) from None
+
+
+def run(args, runner, which) -> int:
+    session = (args.session or os.environ.get(ENV_SESSION) or "").strip()
+    if not session:
+        raise TweetError(say("no_session"))
+    config = config_dir()
+    items = filter_records(read_lines(find_transcript(session, config)))
+    if not items:
+        raise TweetError(say("nothing"))
+    head, tail, n_cut = cut(items)
+    conversation = render(head, tail, n_cut)
+    lang = tweet_language(items)
+    if args.dry_run:
+        print(say("dry_run", chars=len(conversation), items=len(items), cut=n_cut, lang=lang or say("dominant")))
+        print(conversation)
+        return 0
+    call = partial(call_haiku, runner=runner, config=config, which=which)
+    tweet, within, models = summarize(conversation, lang, call=call)
+    if args.json:
+        print(json.dumps({"tweet": tweet, "chars": len(tweet), "lang": lang, "model": models[0], "session": session,
+                          "input_chars": len(conversation), "cut": n_cut}, ensure_ascii=False))
+    else:
+        print(tweet)
+    if not within:
+        print(say("over_limit", n=len(tweet), limit=LIMIT), file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv=None, runner=subprocess.run, which=shutil.which) -> int:
+    """Run once. The language of the messages is set here (--lang, then CAPYBARA_LANG, then en) and put back
+    afterwards, so an in-process caller (the tests) never inherits another run's language."""
+    global CLI_LANG
+    args = parser().parse_args(argv)
+    before = CLI_LANG
+    use_lang(args.lang)
+    try:
+        return run(args, runner, which)
+    except TweetError as exc:
+        print(f"tweet: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        CLI_LANG = before
+
+
+if __name__ == "__main__":
+    sys.exit(main())
