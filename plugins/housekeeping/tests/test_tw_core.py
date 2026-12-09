@@ -83,6 +83,21 @@ class FilterTest(unittest.TestCase):
         mixed = prompt('look at this <pasted_content id="1">x\ny</pasted_content id="1"> please')
         self.assertEqual(tw.filter_records([whole, mixed]), [Item("U", "the spec text"), Item("U", "look at this x y please")])
 
+    def test_a_paste_or_a_typed_prompt_that_starts_with_a_tag_is_kept(self):
+        xml = prompt('<pasted_content id="1"><?xml version="1.0"?><a>b</a></pasted_content id="1">')
+        html = prompt("<div>why is this centered?</div>")
+        self.assertEqual(tw.filter_records([xml, html]),
+                         [Item("U", '<?xml version="1.0"?><a>b</a>'), Item("U", "<div>why is this centered?</div>")])
+
+    def test_a_paste_in_slash_command_args_is_unwrapped(self):
+        line = command("/foo", '<pasted_content id="9">the log</pasted_content id="9">')
+        self.assertEqual(tw.filter_records([line]), [Item("U", "the log")])
+
+    def test_another_plugins_tweet_does_not_cut_by_either_path(self):
+        lines = [prompt("a"), answer(tool_use("Skill", skill="social:tweet"), text("posted")),
+                 command("/social:tweet", "hello")]
+        self.assertEqual(tw.filter_records(lines), [Item("U", "a"), Item("A", "posted"), Item("U", "hello")])
+
     def test_only_the_last_invocation_cuts(self):
         lines = [prompt("a"), command("/tweet", ""), answer(text("old tweet")), prompt("b"), command("/tweet", "")]
         self.assertEqual(tw.filter_records(lines), [Item("U", "a"), Item("A", "old tweet"), Item("U", "b")])
@@ -136,6 +151,15 @@ class CutTest(unittest.TestCase):
         self.assertLessEqual(line_len(tail[0]), 800)
         self.assertTrue(tail[0].text.startswith("yyy"))
 
+
+    def test_a_first_item_longer_than_the_head_share_is_kept_truncated(self):
+        items = [Item("U", "goal " + "g" * 5_000)] + self.items(30)
+        head, tail, n_cut = tw.cut(items, 2_000)
+        self.assertEqual(len(head), 1)
+        self.assertTrue(head[0].text.startswith("goal ggg"))
+        self.assertLessEqual(line_len(head[0]), 400)
+        self.assertEqual(tail, items[len(items) - len(tail):])
+        self.assertEqual(1 + len(tail) + n_cut, len(items))
 
 PT = ["Vamos corrigir o bug do login que aparece quando o usuario nao tem senha",
       "Isso esta certo, mas eu acho que a tela ainda precisa de um ajuste para o celular",

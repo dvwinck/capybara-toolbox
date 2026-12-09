@@ -96,7 +96,7 @@ python3 -I plugins/housekeeping/skills/tweet/scripts/tweet.py --session ID --jso
 
 It reads the session's transcript and keeps only your prompts and the text of Claude's answers: tool calls, tool output, thinking and subagents are left out by a fixed filter, which usually shrinks a session to about 1% of its transcript. A very long session is cut to 220,000 characters, keeping its start and its end. The tweet is written in the language your prompts use most.
 
-Haiku is forced even when Claude, not you, invokes the skill: the script calls `claude -p --model haiku` itself, with no tools, no MCP servers, your hooks off and nothing saved, and it shows the tweet only if Haiku and no other model answered. It needs the `claude` command on `PATH`, and it uses your Claude login: **the filtered conversation is sent to Anthropic** to be summarized. Known limit: your global `~/.claude/CLAUDE.md` still reaches Haiku (Claude Code loads it in every call); the instructions tell Haiku to follow only the summary rules.
+Haiku is forced even when Claude, not you, invokes the skill: the script calls `claude -p --model haiku` itself, with no tools, no MCP servers, your hooks off and nothing saved, and it shows the tweet only if Haiku and no other model answered. It needs the `claude` command on `PATH`, and it uses your Claude login: **the filtered conversation is sent to Anthropic** to be summarized. Known limit: your global `~/.claude/CLAUDE.md`, and a `CLAUDE.md` in a folder above the Claude config folder such as `~/CLAUDE.md`, still reach Haiku (Claude Code loads them in every call); the instructions tell Haiku to follow only the summary rules.
 
 ## Safety
 

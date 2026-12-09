@@ -61,6 +61,7 @@ MSG = {
         "dry_run": "{chars} characters, {items} items, {cut} cut; tweet language: {lang}",
         "dominant": "the dominant one",
         "no_read": "cannot read {path}: {detail}",
+        "unexpected": "unexpected error: {detail}",
     },
     "pt-BR": {
         "bad_session": "nao e um id de sessao: {id}",
@@ -79,6 +80,7 @@ MSG = {
         "dry_run": "{chars} caracteres, {items} itens, {cut} cortados; idioma do tweet: {lang}",
         "dominant": "o predominante",
         "no_read": "nao consigo ler {path}: {detail}",
+        "unexpected": "erro inesperado: {detail}",
     },
 }
 
@@ -145,7 +147,8 @@ Item = namedtuple("Item", "role text")  # role "U" (a user prompt) or "A" (the t
 _UNSAFE_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u200e\u200f\ud800-\udfff]")
 _ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 _NAME_RE = re.compile(r"<command-name>\s*(/[^<\s]+)\s*</command-name>")
-INVOCATIONS = ("/tweet", "/housekeeping:tweet")  # the command names that start this skill
+NAMES = ("tweet", "housekeeping:tweet")  # this skill, as a Skill call names it; a slash command adds "/"
+_ECHO_RE = re.compile(r"<[a-z]+(?:-[a-z]+)+[\s>]")  # Claude Code's own tags (command-name, bash-input...)
 _PASTED_RE = re.compile(r"<pasted_content[^>]*>(.*?)</pasted_content[^>]*>", re.S)  # a paste: the user's own text
 _INTERRUPTED_RE = re.compile(r"\[Request interrupted by user[^\]]*\]")  # Claude Code's marker, not a prompt
 
@@ -180,26 +183,27 @@ def _raw_prompt(record: dict) -> Optional[str]:
 
 
 def prompt_of(record: dict) -> Optional[str]:
-    """The text of a real prompt: pasted text is unwrapped and kept, a slash command gives its args (none: no
-    prompt), and any other text that starts with `<` (a hook or command echo) is no prompt."""
+    """The text of a real prompt: a slash command gives its args (none: no prompt), any other text that starts
+    with one of Claude Code's own hyphenated tags (a hook or command echo) is no prompt, and pasted text is unwrapped
+    and kept, even when it starts with `<` (XML, HTML)."""
     raw = _raw_prompt(record)
     if raw is None:
         return None
-    raw = _PASTED_RE.sub(lambda m: m.group(1), raw).strip()
-    if raw.startswith("<"):
+    if _ECHO_RE.match(raw):
         args = _ARGS_RE.search(raw)
         raw = args.group(1).strip() if args else ""
-    if _INTERRUPTED_RE.fullmatch(raw.strip()):
+    raw = _PASTED_RE.sub(lambda m: m.group(1), raw).strip()
+    if _INTERRUPTED_RE.fullmatch(raw):
         return None
     return safe(raw) or None
 
 
 def _invokes(block: dict) -> bool:
-    """A Skill tool call for this skill (`tweet` or `<plugin>:tweet`)."""
+    """A Skill tool call for this skill (one of NAMES)."""
     if block.get("type") != "tool_use" or block.get("name") != "Skill" or not isinstance(block.get("input"), dict):
         return False
     skill = block["input"].get("skill")
-    return isinstance(skill, str) and (skill == "tweet" or skill.endswith(":tweet"))
+    return skill in NAMES
 
 
 def _is_invocation(record: dict) -> bool:
@@ -207,7 +211,7 @@ def _is_invocation(record: dict) -> bool:
     raw = _raw_prompt(record)
     if raw is not None:
         name = _NAME_RE.search(raw)
-        return bool(name) and name.group(1) in INVOCATIONS
+        return bool(name) and name.group(1).lstrip("/") in NAMES
     return record.get("type") == "assistant" and _main_chain(record) and any(_invokes(b) for b in blocks(record))
 
 
@@ -280,11 +284,18 @@ def _cost(item: Item) -> int:
     return len(_line(item)) + 1  # the line and its newline
 
 
+def _shortened(item: Item, budget: int) -> Item:
+    """The item with its text cut so that its line, an ellipsis and the newline fit in `budget`."""
+    room = budget - len(_line(Item(item.role, ""))) - 2
+    return Item(item.role, item.text[:max(room, 0)] + "\u2026")
+
+
 def cut(items: list, budget: int = BUDGET) -> tuple:
     """(head, tail, number of items left out). Under the budget, everything is the head. Over it, the head is the
     longest run from the start within HEAD_SHARE of the budget (the goal) and the tail the longest run from the end
-    within the rest (the outcome), whole items only; a last item longer than the whole tail share is kept alone,
-    cut to fit, so one huge prompt never leaves nothing to summarize."""
+    within the rest (the outcome), whole items only. A first item longer than the head share is kept alone, cut
+    to fit, so a huge first prompt never hides the goal; a last item longer than the tail share likewise, so one
+    huge prompt never leaves nothing to summarize."""
     if sum(map(_cost, items)) <= budget:
         return list(items), [], 0
     head_budget = int(budget * HEAD_SHARE)
@@ -295,6 +306,8 @@ def cut(items: list, budget: int = BUDGET) -> tuple:
             break
         head.append(item)
         used += _cost(item)
+    if not head and len(items) > 1:
+        head = [_shortened(items[0], head_budget)]
     tail, used = [], 0
     for item in reversed(items[len(head):]):
         if used + _cost(item) > tail_budget:
@@ -302,9 +315,7 @@ def cut(items: list, budget: int = BUDGET) -> tuple:
         tail.insert(0, item)
         used += _cost(item)
     if not tail and len(items) > len(head):
-        last = items[-1]
-        room = tail_budget - len(_line(Item(last.role, ""))) - 2  # the prefix, the ellipsis and the newline
-        tail = [Item(last.role, last.text[:max(room, 0)] + "\u2026")]
+        tail = [_shortened(items[-1], tail_budget)]
     return head, tail, len(items) - len(head) - len(tail)
 
 
@@ -377,8 +388,9 @@ def child_env(env) -> dict:
 
 
 def workdir(config: Path) -> Path:
-    """`<config>/tweet/cwd`, one fixed empty folder (mode 0700) for every run: no project CLAUDE.md or settings
-    apply there, and Claude Code records no new project per run."""
+    """`<config>/tweet/cwd`, one fixed empty folder (mode 0700) for every run: no project settings apply there,
+    and Claude Code records no new project per run. A CLAUDE.md in an ancestor folder (`~/CLAUDE.md` when the
+    config is under the home folder) still loads, like the global `~/.claude/CLAUDE.md`: a known limit."""
     path = Path(config, "tweet", "cwd")
     try:
         path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -410,7 +422,8 @@ def call_haiku(conversation: str, system: str, runner=subprocess.run, claude: Op
         raise TweetError(say("no_claude"))
     stdin = f"{DATA_NOTICE}\n<<<CONVERSATION\n{conversation}\nCONVERSATION>>>"
     try:
-        proc = runner(build_argv(claude, system), input=stdin, capture_output=True, text=True, timeout=TIMEOUT,
+        proc = runner(build_argv(claude, system), input=stdin, capture_output=True, text=True, encoding="utf-8",
+                      errors="replace", timeout=TIMEOUT,
                       cwd=str(workdir(config or config_dir())), env=child_env(os.environ))
     except FileNotFoundError:
         raise TweetError(say("no_claude")) from None
@@ -441,9 +454,9 @@ QUOTE_CHARS = frozenset("".join(k + v for k, v in QUOTES.items()))
 
 
 def clean_tweet(text: str) -> str:
-    """The answer as one line: whitespace runs (newlines too) become one space, and one pair of quotes around the
-    whole text is removed when no other quote of that kind is inside."""
-    text = " ".join(text.split())
+    """The answer as one line: control characters become U+FFFD and whitespace runs (newlines too) one space (see
+    safe), and one pair of quotes around the whole text is removed when no other quote of that kind is inside."""
+    text = safe(text)
     if len(text) >= 2 and QUOTES.get(text[0]) == text[-1] and text[0] not in text[1:-1] and text[-1] not in text[1:-1]:
         text = text[1:-1].strip()
     if all(c in QUOTE_CHARS or c.isspace() for c in text):
@@ -452,15 +465,19 @@ def clean_tweet(text: str) -> str:
 
 
 def summarize(conversation: str, lang: Optional[str], call=call_haiku) -> tuple:
-    """(tweet, within LIMIT, model ids). An answer over the limit gets one second try that says its length; an
-    empty answer is an error. `call(conversation, system)` returns (text, model ids)."""
+    """(tweet, within LIMIT, model ids). An answer over the limit gets one second try that shows it and its length;
+    an empty second answer keeps the first, over the limit. An empty first answer is an error.
+    `call(conversation, system)` returns (text, model ids)."""
     system = system_prompt(lang)
     text, models = call(conversation, system)
     tweet = clean_tweet(text)
     if len(tweet) > LIMIT:
-        retry = f"{system} Your last answer had {len(tweet)} characters; rewrite it in at most {LIMIT}."
-        text, models = call(conversation, retry)
-        tweet = clean_tweet(text)
+        retry = (f"{system} Your last answer had {len(tweet)} characters, over the limit: <<<{tweet}>>>. "
+                 f"Rewrite it in at most {LIMIT}.")
+        text, retry_models = call(conversation, retry)
+        shorter = clean_tweet(text)
+        if shorter:
+            tweet, models = shorter, retry_models
     if not tweet:
         raise TweetError(say("empty"))
     return tweet, len(tweet) <= LIMIT, models
@@ -526,6 +543,9 @@ def main(argv=None, runner=subprocess.run, which=shutil.which) -> int:
         return run(args, runner, which)
     except TweetError as exc:
         print(f"tweet: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # exit 1 means "over the limit" to the skill: a crash must not look like it
+        print(f"tweet: {say('unexpected', detail=f'{type(exc).__name__}: {exc}')}", file=sys.stderr)
         return 2
     finally:
         CLI_LANG = before

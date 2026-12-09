@@ -151,6 +151,11 @@ class HaikuCallTest(unittest.TestCase):
         self.assertEqual(call["timeout"], 120)
         self.assertNotIn("CLAUDE_CODE_SESSION_ID", call["env"])
 
+    def test_the_output_is_decoded_as_utf8_whatever_the_locale(self):
+        runner = FakeRunner()
+        self.call(runner)
+        self.assertEqual((runner.calls[0]["encoding"], runner.calls[0]["errors"]), ("utf-8", "replace"))
+
     def test_haiku_answers_give_the_text_and_the_models(self):
         self.assertEqual(self.call(FakeRunner()), ("Fixed the login bug; tests pass.", ["claude-haiku-5-5"]))
 
@@ -203,6 +208,9 @@ class CleanAndRetryTest(unittest.TestCase):
         self.assertEqual(tw.clean_tweet("  plain  "), "plain")
         self.assertEqual(tw.clean_tweet('"a" and "b"'), '"a" and "b"')
 
+    def test_control_characters_in_the_answer_are_replaced(self):
+        self.assertEqual(tw.clean_tweet("a\x1b[2Jb\u202e"), "a\ufffd[2Jb\ufffd")
+
     def fake_call(self, *answers):
         calls = []
 
@@ -217,6 +225,17 @@ class CleanAndRetryTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertNotIn("300", calls[0])
         self.assertIn("300", calls[1])
+
+    def test_the_retry_shows_haiku_its_own_long_answer(self):
+        call, calls = self.fake_call("long " * 60, "short")
+        tw.summarize("U: a", "en", call=call)
+        self.assertIn("long long long", calls[1])
+
+    def test_an_empty_retry_keeps_the_first_answer_as_over_the_limit(self):
+        for empty in ("", '""'):
+            with self.subTest(empty=empty):
+                call, _ = self.fake_call("x" * 300, empty)
+                self.assertEqual(tw.summarize("U: a", "en", call=call), ("x" * 300, False, ["claude-haiku-5-5"]))
 
     def test_still_long_after_the_retry_is_returned_as_over_the_limit(self):
         call, calls = self.fake_call("x" * 300, "y" * 290)
@@ -335,6 +354,12 @@ class MainTest(unittest.TestCase):
         self.assertIn("claude-sonnet-5-5", err)
         self.assertNotIn("Traceback", err)
 
+
+    def test_an_unexpected_error_is_exit_2_not_the_over_the_limit_code(self):
+        code, out, err, _ = self.run_main(runner=FakeRunner(RuntimeError("codec trouble")))
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("codec trouble", err)
+        self.assertNotIn("Traceback", err)
 
 if __name__ == "__main__":
     unittest.main()
