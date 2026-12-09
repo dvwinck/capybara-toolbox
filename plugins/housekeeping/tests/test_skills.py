@@ -62,6 +62,18 @@ class SkillFilesTest(unittest.TestCase):
         for section in ho.SECTIONS["en"]:
             self.assertIn(f"## {section}", text)
 
+    def test_the_tweet_skill_relays_the_output_verbatim_with_a_long_enough_timeout(self):
+        text = (SKILLS / "tweet" / "SKILL.md").read_text(encoding="utf-8")
+        meta = frontmatter(text)
+        for trigger in ("/tweet", "/housekeeping:tweet", "summarize this session in a tweet", "resume a sessão num tweet"):
+            self.assertIn(trigger, meta["description"])
+        self.assertIn("posts nothing", meta["description"])
+        self.assertIn("300000", text)  # two Haiku calls of up to 120 s each: the Bash default of 2 min is too short
+        self.assertIn("verbatim", text)
+        self.assertIn("--dry-run", text)
+        self.assertIn("exit code 1", text.lower())
+        self.assertIn("exit code 2", text.lower())
+
     def test_handoff_and_tweet_run_on_haiku_and_the_others_keep_the_session_model(self):
         models = {f.name: frontmatter((f / "SKILL.md").read_text(encoding="utf-8")).get("model") for f in SKILLS.iterdir()}
         self.assertEqual(models, {"doc-truth": None, "handoff": "haiku", "todo-sweep": None, "tweet": "haiku"})
