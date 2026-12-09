@@ -62,9 +62,9 @@ class SkillFilesTest(unittest.TestCase):
         for section in ho.SECTIONS["en"]:
             self.assertIn(f"## {section}", text)
 
-    def test_the_handoff_skill_runs_on_haiku_and_the_others_keep_the_session_model(self):
+    def test_handoff_and_tweet_run_on_haiku_and_the_others_keep_the_session_model(self):
         models = {f.name: frontmatter((f / "SKILL.md").read_text(encoding="utf-8")).get("model") for f in SKILLS.iterdir()}
-        self.assertEqual(models, {"doc-truth": None, "handoff": "haiku", "todo-sweep": None})
+        self.assertEqual(models, {"doc-truth": None, "handoff": "haiku", "todo-sweep": None, "tweet": "haiku"})
 
     def test_the_handoff_example_header_is_exactly_what_the_tool_renders(self):
         from helpers import load_handoff

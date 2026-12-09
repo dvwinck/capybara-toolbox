@@ -16,6 +16,7 @@ SKILLS = ROOT / "skills"
 DOC_TRUTH = SKILLS / "doc-truth" / "scripts" / "doc_truth.py"
 HANDOFF = SKILLS / "handoff" / "scripts" / "handoff.py"
 TODO_SWEEP = SKILLS / "todo-sweep" / "scripts" / "todo_sweep.py"
+TWEET = SKILLS / "tweet" / "scripts" / "tweet.py"
 CAPY = SKILLS / "todo-sweep" / "scripts" / "capy_board.py"
 ENGINE = REPO / "plugins" / "ar-board" / "skills" / "ar-board" / "scripts" / "ar_board.py"
 
@@ -37,6 +38,10 @@ def load_handoff():
 
 def load_todo_sweep():
     return load_module(TODO_SWEEP, "todo_sweep")
+
+
+def load_tweet():
+    return load_module(TWEET, "tweet")
 
 
 def load_capy():
