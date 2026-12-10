@@ -1,8 +1,8 @@
 # housekeeping
 
-Ferramentas pequenas que mantêm um repositório e uma sessão de trabalho honestos. Um plugin, várias skills, acrescentadas uma por versão: o **doc-truth** confere se o que os documentos de um repositório dizem existe de verdade, o **handoff** escreve uma nota de fim de sessão com os fatos do git e as citações conferidos, e o **todo-sweep** faz a triagem de comentários `TODO` e `FIXME` num painel local. Tudo funciona sem rede, com a biblioteca padrão do Python e `git`, e não mexe nos seus arquivos versionados: o doc-truth não grava nada, e o handoff e o todo-sweep gravam só nas próprias pastas.
+Ferramentas pequenas que mantêm um repositório e uma sessão de trabalho honestos. Um plugin, várias skills, acrescentadas uma por versão: o **doc-truth** confere se o que os documentos de um repositório dizem existe de verdade, o **handoff** escreve uma nota de fim de sessão com os fatos do git e as citações conferidos, o **todo-sweep** faz a triagem de comentários `TODO` e `FIXME` num painel local, e o **tweet** resume a sessão atual em 280 caracteres, escritos pelo Haiku. Tudo, menos o tweet, funciona sem rede, com a biblioteca padrão do Python e `git`, e nenhuma ferramenta mexe nos seus arquivos versionados: o doc-truth não grava nada, e o handoff, o todo-sweep e o tweet gravam só nas próprias pastas.
 
-- **Versão:** veja o [CHANGELOG](CHANGELOG.md) · **Requer:** `python3` (somente biblioteca padrão) e `git`.
+- **Versão:** veja o [CHANGELOG](CHANGELOG.md) · **Requer:** `python3` (somente biblioteca padrão) e `git`; o tweet precisa do comando `claude` em vez do `git`.
 - **Idiomas:** as skills estão em inglês; a saída das ferramentas, as notas do handoff, o painel do todo-sweep, seus cards e seu relatório saem em inglês por padrão ou em pt-BR (`--lang pt-BR` em todo comando ou `CAPYBARA_LANG`); a documentação está em inglês e este arquivo é a versão em português ([README.md](README.md)).
 
 ## Instalação
@@ -84,9 +84,23 @@ O `scan` procura, dentro dos comentários dos arquivos de texto rastreados (mark
 
 A decisão só é registrada: o `report` exige um painel concluído na rodada atual e grava um relatório somente leitura, e **nenhum arquivo-fonte é editado**. Discard (Descartar) e Keep (Manter) também ficam lembrados em `.todo-sweep/ledger.json` por um hash do arquivo e do texto (nunca da linha), então o próximo scan oferece os próximos TODOs e não os mesmos; Resolve (Resolver) não é lembrado, então esse TODO continua na lista até sumir do código. O painel é uma cópia gerada, byte a byte, do motor do ar-board (`capy_board.py`), e a skill continua instalável sozinha.
 
+### tweet
+
+A sessão atual em até 280 caracteres, escrita pelo Haiku. Peça ao Claude *"resume a sessão num tweet"* ou chame `/housekeeping:tweet`, ou rode você mesmo dentro de uma sessão do Claude Code:
+
+```bash
+python3 -I plugins/housekeeping/skills/tweet/scripts/tweet.py              # o tweet (saída 0), acima de 280 depois da segunda tentativa (1), erro (2)
+python3 -I plugins/housekeeping/skills/tweet/scripts/tweet.py --dry-run    # o que iria para o Haiku; não chama nada
+python3 -I plugins/housekeeping/skills/tweet/scripts/tweet.py --session ID --json
+```
+
+Ele lê a transcrição da sessão e guarda só os seus pedidos e o texto das respostas do Claude: chamadas de ferramenta, saída de ferramenta, raciocínio e subagentes ficam de fora por um filtro fixo, que costuma reduzir uma sessão a cerca de 1% da transcrição. Uma sessão muito longa é cortada em 220.000 caracteres, com o começo e o fim. O tweet sai no idioma que os seus pedidos mais usam.
+
+O Haiku é obrigatório mesmo quando é o Claude, e não você, que chama a skill: o script chama `claude -p --model haiku` por conta própria, sem ferramentas, sem servidores MCP, com os seus hooks desligados e sem gravar nada, e só mostra o tweet se o Haiku, e nenhum outro modelo, respondeu. Ele precisa do comando `claude` no `PATH` e usa o seu login do Claude: **a conversa filtrada é enviada à Anthropic** para ser resumida. Limitação conhecida: o seu `~/.claude/CLAUDE.md` global, e um `CLAUDE.md` numa pasta acima da pasta de configuração do Claude, como o `~/CLAUDE.md`, ainda chegam ao Haiku (o Claude Code os carrega em toda chamada); as instruções mandam o Haiku seguir só as regras do resumo.
+
 ## Segurança
 
-Todas as ferramentas deste plugin deixam os seus arquivos rastreados em paz, nenhuma usa a rede e nenhuma roda um comando citado num documento. O handoff escreve só as suas notas, em `.handoff/`, e o todo-sweep só os seus lotes, relatórios e registro, em `.todo-sweep/` (mantenha as duas fora do git: podem citar caminhos internos e código, e uma pasta que seja link simbólico é recusada). Elas confiam na configuração do próprio git do repositório (o git a lê), então não as rode num repositório em que você não confia.
+Todas as ferramentas deste plugin deixam os seus arquivos rastreados em paz, nenhuma roda um comando citado num documento e só o tweet usa a rede: ele envia a conversa filtrada à Anthropic pelo seu próprio login do `claude` e grava só uma pasta de trabalho vazia, `<pasta de config do claude>/tweet/cwd`. O handoff escreve só as suas notas, em `.handoff/`, e o todo-sweep só os seus lotes, relatórios e registro, em `.todo-sweep/` (mantenha as duas fora do git: podem citar caminhos internos e código, e uma pasta que seja link simbólico é recusada). Elas confiam na configuração do próprio git do repositório (o git a lê), então não as rode num repositório em que você não confia.
 
 ## Desenvolvimento
 

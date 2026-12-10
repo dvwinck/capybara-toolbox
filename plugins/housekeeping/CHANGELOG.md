@@ -6,6 +6,11 @@ All notable changes to the **housekeeping** plugin are documented here. The form
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-09
+
+### Added
+- tweet: a new skill that summarizes the current Claude Code session in at most 280 characters, in the session's dominant language, always written by Haiku. `tweet.py` reads the session's transcript (`CLAUDE_CODE_SESSION_ID`, or `--session ID`), keeps only the user's prompts (a slash command gives its arguments) and the text of the answers, cuts it to 220,000 characters (the first fifth and the last four fifths), and calls `claude -p --model haiku` with no tools, no MCP servers, no skills, hooks off (`disableAllHooks`), nothing saved and the session variables removed, from one fixed working folder (`<claude config dir>/tweet/cwd`). It shows the tweet only when `modelUsage` names Haiku and nothing else; an answer over 280 characters gets one second try. `--json`, `--dry-run` and `--lang` as in the other scripts; exit 0 printed, 1 over the limit, 2 error.
+
 ## [0.5.1] - 2026-11-12
 
 ### Fixed

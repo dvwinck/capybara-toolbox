@@ -23,6 +23,7 @@ SCRIPTS = {  # skill name -> script; only the ones that exist are part of the pl
     "doc-truth": "skills/doc-truth/scripts/doc_truth.py",
     "handoff": "skills/handoff/scripts/handoff.py",
     "todo-sweep": "skills/todo-sweep/scripts/todo_sweep.py",
+    "tweet": "skills/tweet/scripts/tweet.py",
 }
 PLUGIN = ".claude-plugin/plugin.json"
 CAPY = "skills/todo-sweep/scripts/capy_board.py"  # generated: a byte copy of the ar-board engine

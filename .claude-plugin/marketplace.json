@@ -86,8 +86,8 @@
         "skill"
       ],
       "category": "productivity",
-      "version": "0.5.1",
-      "description": "Small tools that keep a repository and a work session honest without editing tracked files: doc-truth checks that what the documents say exists, handoff writes an end-of-session note whose citations are verified, todo-sweep triages TODO and FIXME comments on a local board. Python standard library and git only.",
+      "version": "0.6.0",
+      "description": "Small tools that keep a repository and a work session honest without editing tracked files: doc-truth checks that what the documents say exists, handoff writes an end-of-session note whose citations are verified, todo-sweep triages TODO and FIXME comments on a local board, tweet sums up the session in 280 characters written by Haiku. Python standard library and git (tweet needs the claude CLI).",
       "homepage": "https://github.com/dvwinck/capybara-toolbox",
       "repository": "https://github.com/dvwinck/capybara-toolbox"
     },
