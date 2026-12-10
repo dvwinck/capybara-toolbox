@@ -150,6 +150,7 @@ _NAME_RE = re.compile(r"<command-name>\s*(/[^<\s]+)\s*</command-name>")
 NAMES = ("tweet", "housekeeping:tweet")  # this skill, as a Skill call names it; a slash command adds "/"
 _ECHO_RE = re.compile(r"<[a-z]+(?:-[a-z]+)+[\s>]")  # Claude Code's own tags (command-name, bash-input...)
 _PASTED_RE = re.compile(r"<pasted_content[^>]*>(.*?)</pasted_content[^>]*>", re.S)  # a paste: the user's own text
+SYNTHETIC = "<synthetic>"  # the model Claude Code names on the notices it writes itself
 _INTERRUPTED_RE = re.compile(r"\[Request interrupted by user[^\]]*\]")  # Claude Code's marker, not a prompt
 
 
@@ -172,6 +173,15 @@ def blocks(record: dict) -> list:
 
 def _main_chain(record: dict) -> bool:
     return not (record.get("isMeta") or record.get("isSidechain") or record.get("isCompactSummary"))
+
+
+def _model_answer(record: dict) -> bool:
+    """A main-chain answer written by the model: not one of Claude Code's own notices (an API error, a rate
+    limit, "No response requested."), which it records as answers from the model `<synthetic>`."""
+    if record.get("type") != "assistant" or not _main_chain(record) or record.get("isApiErrorMessage"):
+        return False
+    message = record.get("message")
+    return not (isinstance(message, dict) and message.get("model") == SYNTHETIC)
 
 
 def _raw_prompt(record: dict) -> Optional[str]:
@@ -252,7 +262,8 @@ def _cut_point(records: list) -> tuple:
 def filter_records(lines: Iterable[str]) -> list:
     """The conversation of a transcript: each real prompt and the text of each answer, in order, up to the request
     for this tweet (see _cut_point). Thinking, tool calls and results, attachments, meta, sidechain and
-    compact-summary records, and lines that are not a JSON object (a half-written last line) are left out."""
+    compact-summary records, Claude Code's own notices (see _model_answer) and lines that are not a JSON object
+    (a half-written last line) are left out."""
     records = []
     for line in lines:
         try:
@@ -267,7 +278,7 @@ def filter_records(lines: Iterable[str]) -> list:
         text = prompt_of(record)
         if text is not None:
             items.append(Item("U", text))
-        elif record.get("type") == "assistant" and _main_chain(record):
+        elif _model_answer(record):
             items += _answer_items(record)
     if keep_last_text:
         items += _answer_items(records[stop])  # the text before the Skill call in the same answer

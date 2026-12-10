@@ -106,6 +106,16 @@ class FilterTest(unittest.TestCase):
         lines = [prompt("a"), answer(tool_use("Skill", skill="handoff"), text("noted"))]
         self.assertEqual(tw.filter_records(lines), [Item("U", "a"), Item("A", "noted")])
 
+    def test_claude_codes_own_notices_are_not_answers(self):
+        def synthetic(t, **flags):
+            return json.dumps({"type": "assistant", "message": {"role": "assistant", "model": "<synthetic>",
+                                                                "content": [text(t)]}, **flags})
+        lines = [prompt("go"), synthetic("API Error: Your computer went to sleep mid-response.", isApiErrorMessage=True,
+                                         error="server_error"),
+                 synthetic("You've hit your 5-hour limit", isApiErrorMessage=True, error="rate_limit"),
+                 synthetic("No response requested."), answer(text("done"))]
+        self.assertEqual(tw.filter_records(lines), [Item("U", "go"), Item("A", "done")])
+
     def test_the_interruption_markers_are_not_prompts(self):
         lines = [prompt("[Request interrupted by user]"), prompt("[Request interrupted by user for tool use]"), prompt("go")]
         self.assertEqual(tw.filter_records(lines), [Item("U", "go")])
