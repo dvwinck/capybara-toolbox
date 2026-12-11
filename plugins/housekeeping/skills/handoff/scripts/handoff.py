@@ -7,6 +7,7 @@
 #   handoff.py collect [REPO] [--base REF] [--json]                   # fatos do git (branch, ponta, a frente/atras, sujos...)
 #   handoff.py write   [REPO] --draft FILE|- [--out DIR] [--base REF] # confere as citacoes e grava .handoff/AAAA-MM-DD-hhmmss_<sessao>.md
 #                      [--session-id ID] [--session-name NOME]        # <sessao>: o nome dado pelo usuario (/rename), senao o id da sessao
+#                      [--title TITULO]                               # nomeia a sessao (custom-title no transcript), se ela ainda nao tem nome
 #                                                                     # (um bloco --- Chave: Valor --- no inicio do rascunho vira a metainfo da nota)
 #   handoff.py verify  FILE [REPO] [--json]                           # confere as citacoes de uma nota ou rascunho
 #   handoff.py resume  [REPO] [--file FILE] [--json]                  # mostra a nota mais recente e o que mudou desde entao
@@ -111,6 +112,9 @@ MSG = {
         "t_many": "more than one transcript for this session", "t_not_file": "the transcript is not a regular file",
         "t_partial": "the transcript ends mid-line (Claude Code may be writing it)",
         "t_failed": "could not append to the transcript: {e}",
+        "title_set": "session title set: {title}",
+        "title_kept": "session title kept: {name} (the session already has a name; handoff never renames it)",
+        "title_skipped": "session title not set: {why}",
     },
     "pt-BR": {
         "git_missing": "git nao encontrado ({e})", "not_repo": "{path} nao e um repositorio git",
@@ -155,6 +159,9 @@ MSG = {
         "t_many": "ha mais de um transcript para esta sessao", "t_not_file": "o transcript nao e um arquivo comum",
         "t_partial": "o transcript termina no meio de uma linha (o Claude Code pode estar gravando)",
         "t_failed": "nao consegui acrescentar ao transcript: {e}",
+        "title_set": "titulo da sessao gravado: {title}",
+        "title_kept": "titulo da sessao mantido: {name} (a sessao ja tem nome; o handoff nunca a renomeia)",
+        "title_skipped": "titulo da sessao nao gravado: {why}",
     },
 }
 
@@ -962,6 +969,8 @@ def parser():
     w.add_argument("--base")
     w.add_argument("--session-id", help=f"session id for the file name (default: {ENV_SESSION})")
     w.add_argument("--session-name", help="session name for the file name (default: the draft's Session name row, then /rename)")
+    w.add_argument("--title", help=f"session title, at most {TITLE_MAX} characters: appended to the session's transcript "
+                                   "unless the session already has a name")
     w.add_argument("--json", action="store_true")
     v = sub.add_parser("verify", parents=[lang], help="check the citations of a note or a draft")
     v.add_argument("file")
@@ -1009,14 +1018,18 @@ def run_command(args):
             emit(args, facts, facts_report(facts))
             return 0
         if args.cmd == "write":
-            res = write_note(root, read_draft(args.draft), args.out, args.base, CLI_LANG, args.session_id, args.session_name)
+            res = write_note(root, read_draft(args.draft), args.out, args.base, CLI_LANG, args.session_id, args.session_name,
+                             args.title)
             bad = [c for c in res["citations"] if not c["verified"]]
             lines = [say("saved", path=res["path"]), say("n_citations", n=len(res["citations"])) + ", " + say("n_unverified", n=len(bad))]
             lines += citation_lines(bad)
             lines += [say("missing_section", name=name) for name in res["missing"]]
             lines += [say("missing_meta", name=name) for name in res["missing_meta"]]
+            if res["title"]:
+                t = res["title"]
+                lines.append(say("title_" + t["status"], title=t["value"], name=t["why"], why=t["why"]))
             emit(args, {"schema": SCHEMA, "path": res["path"], "session": res["session"], "citations": clean_result(res["citations"]), "missing_sections": res["missing"],
-                        "missing_meta": res["missing_meta"]}, "\n".join(lines))
+                        "missing_meta": res["missing_meta"], "title": res["title"]}, "\n".join(lines))
             return 1 if bad else 0
         if args.cmd == "verify":
             path = Path(args.file)

@@ -114,6 +114,49 @@ class WriteCliTest(CliCase):
         self.assertIn("could not read the draft", err)
 
 
+class TitleCliTest(CliCase):
+    SID = "ebc148a4-b6c0-4322-a105-a5c364b7eceb"
+
+    def setUp(self):
+        super().setUp()
+        self.config = self.tmp / "claude"
+        env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config), "CLAUDE_CODE_SESSION_ID": self.SID})
+        env.start()
+        self.addCleanup(env.stop)
+        self.draft = self.draft_file("## What was done\n`file:src/a.py`\n")
+
+    def transcript(self):
+        folder = self.config / "projects" / "-p"
+        folder.mkdir(parents=True)
+        (folder / (self.SID + ".jsonl")).write_text('{"type":"user"}\n', encoding="utf-8")
+
+    def test_write_with_a_title_reports_it(self):
+        self.transcript()
+        rc, out, _ = run_main(["write", str(self.repo), "--draft", self.draft, "--title", "Revisao"])
+        self.assertEqual(rc, 0)
+        self.assertIn("\nsession title set: Revisao", out)
+        rc, out, _ = run_main(["write", str(self.repo), "--draft", self.draft, "--title", "Outro", "--lang", "pt-BR"])
+        self.assertIn("\n" + ho.MSG["pt-BR"]["title_kept"].format(name="Revisao"), out)
+
+    def test_write_json_has_the_title(self):
+        self.transcript()
+        rc, out, _ = run_main(["write", str(self.repo), "--draft", self.draft, "--json"])
+        self.assertIsNone(json.loads(out)["title"])
+        rc, out, _ = run_main(["write", str(self.repo), "--draft", self.draft, "--json", "--title", "Revisao"])
+        self.assertEqual(json.loads(out)["title"], {"value": "Revisao", "status": "set", "why": None})
+
+    def test_a_skipped_title_keeps_exit_code_0(self):
+        rc, out, _ = run_main(["write", str(self.repo), "--draft", self.draft, "--title", "Revisao"])
+        self.assertEqual(rc, 0)
+        self.assertIn("\nsession title not set: the session's transcript was not found", out)
+
+    def test_an_invalid_title_is_exit_2(self):
+        rc, out, err = run_main(["write", str(self.repo), "--draft", self.draft, "--title", ""])
+        self.assertEqual((rc, out), (2, ""))
+        self.assertTrue(err.startswith("error: the title must have"))
+        self.assertFalse((self.repo / ".handoff").exists())
+
+
 class VerifyCliTest(CliCase):
     def test_verify_reports_each_citation_and_never_edits_the_file(self):
         path = self.draft_file("`file:src/a.py` `file:nope.py`\n")
