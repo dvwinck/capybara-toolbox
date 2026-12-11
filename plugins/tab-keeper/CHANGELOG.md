@@ -6,6 +6,11 @@ All notable changes to the **tab-keeper** plugin are documented here. The format
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-11
+
+### Fixed
+- A Claude pane without a registry entry is also matched to a transcript by a title that transcript had before, when no transcript has it as its current title. A title set from outside the session, such as housekeeping's `handoff write --title`, changes the transcript and not the open pane, so the pane was saved without its session. A transcript whose current title matches still wins.
+
 ## [0.1.0] - 2026-11-12
 
 ### Added

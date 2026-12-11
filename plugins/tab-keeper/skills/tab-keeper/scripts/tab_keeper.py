@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# tab-keeper 0.1.0 - save iTerm2 windows, tabs and panes with the Claude session in each, and reopen them
+# tab-keeper 0.1.1 - save iTerm2 windows, tabs and panes with the Claude session in each, and reopen them
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Diogo Winck
 """tab-keeper: remembers which Claude Code session runs in which iTerm2 pane, saves the layout of every
@@ -48,7 +48,7 @@ import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 LANGS = ("en", "pt-BR")
 DEFAULT_LANG = LANGS[0]
@@ -379,8 +379,9 @@ def claude_dir():
     return Path(os.environ.get(ENV_CONFIG) or Path.home() / ".claude")
 
 
-def last_titles(path):
-    """(last custom-title, last ai-title) of a transcript; empty strings when absent or unreadable."""
+def last_titles(path, every=None):
+    """(last custom-title, last ai-title) of a transcript; empty strings when absent or unreadable. Every title
+    met on the way is added to the set `every`, when one is given."""
     custom = ai = ""
     try:
         with open(path, "rb") as fh:
@@ -395,8 +396,12 @@ def last_titles(path):
                     continue
                 if item.get("type") == "custom-title" and isinstance(item.get("customTitle"), str):
                     custom = item["customTitle"]
+                    if every is not None:
+                        every.add(custom)
                 elif item.get("type") == "ai-title" and isinstance(item.get("aiTitle"), str):
                     ai = item["aiTitle"]
+                    if every is not None:
+                        every.add(ai)
     except OSError:
         pass
     return custom, ai
@@ -433,8 +438,10 @@ def pane_title(name):
 
 class TitleIndex:
     """Finds the session a pane runs from the pane's title, for Claude sessions started before the hook was
-    active: the most recently written transcript of the pane's project whose current title is that title.
-    Transcripts untouched for REGISTRY_TTL are left out; each project folder is read once."""
+    active: the most recently written transcript of the pane's project whose current title is that title, else
+    one that had that title before (a title set from outside the session, such as housekeeping's `handoff write
+    --title`, changes the transcript and not the open pane). Transcripts untouched for REGISTRY_TTL are left out;
+    each project folder is read once."""
 
     def __init__(self, taken=()):
         self.projects = {}
@@ -452,18 +459,21 @@ class TitleIndex:
             for mtime, f in sorted(files, reverse=True):
                 if mtime < limit or not UUID.fullmatch(f.stem):
                     continue
-                custom, ai = last_titles(f)
-                rows.append((f.stem, custom or ai))
+                every = set()
+                custom, ai = last_titles(f, every)
+                rows.append((f.stem, custom or ai, every))
             self.projects[cwd] = rows
         return self.projects[cwd]
 
     def find(self, cwd, title):
         if not cwd or not title or title == "Claude Code":
             return ""
-        for session, current in self.titles(cwd):
-            if current == title and session not in self.taken:
-                self.taken.add(session)
-                return session
+        rows = self.titles(cwd)
+        for match in (lambda current, every: current == title, lambda current, every: title in every):
+            for session, current, every in rows:
+                if match(current, every) and session not in self.taken:
+                    self.taken.add(session)
+                    return session
         return ""
 
 

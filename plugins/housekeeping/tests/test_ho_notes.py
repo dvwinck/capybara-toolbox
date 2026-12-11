@@ -425,6 +425,21 @@ class SessionTitleTest(TranscriptCase):
         self.assert_skipped(res, "t_failed", e="Input/output error")
         self.assertEqual(path.read_bytes(), before)
 
+    def test_a_platform_without_nofollow_nonblock_or_pread_skips_the_title(self):
+        """Windows has none of these: the note is saved and the title skipped, never a traceback after the save."""
+        path = self.transcript({"type": "user", "message": "hi"})
+        before = path.read_bytes()
+        for name in ("O_NOFOLLOW", "O_NONBLOCK", "pread"):
+            with self.subTest(name=name):
+                saved = getattr(ho.os, name)
+                delattr(ho.os, name)
+                try:
+                    res = self.write(title="t")
+                finally:
+                    setattr(ho.os, name, saved)
+                self.assert_skipped(res, "t_unsupported")
+                self.assertEqual(path.read_bytes(), before)
+
     def test_the_reason_follows_the_language_of_the_run(self):
         ho.use_lang("pt-BR")
         res = self.write(title="t")

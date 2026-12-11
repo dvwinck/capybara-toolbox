@@ -1,4 +1,6 @@
 import json
+import os
+import time
 
 from helpers import PANE_A, PANE_B, PANE_C, SESSION_1, SESSION_2, SESSION_3, TabKeeperCase, query_output
 
@@ -119,6 +121,23 @@ class PaneTitleTest(TabKeeperCase):
     def test_the_default_title_never_matches(self):
         self.transcript("/w", SESSION_1, "Claude Code")
         self.assertEqual(self.tk.TitleIndex().find("/w", "Claude Code"), "")
+
+    def test_a_pane_still_showing_an_earlier_title_is_found(self):
+        """A title set from outside (handoff's --title) changes the transcript, not the open pane's title."""
+        self.transcript("/w", SESSION_1, "Fix the parser", custom="Handoff names the session")
+        self.assertEqual(self.tk.TitleIndex().find("/w", "Fix the parser"), SESSION_1)
+        self.assertEqual(self.tk.TitleIndex().find("/w", "Handoff names the session"), SESSION_1)
+
+    def test_the_current_title_wins_over_an_earlier_one(self):
+        older = self.transcript("/w", SESSION_2, "Fix the parser")
+        newer = self.transcript("/w", SESSION_1, "Fix the parser", "Parser and lexer")
+        now = time.time()
+        os.utime(older, (now - 60, now - 60))
+        os.utime(newer, (now, now))  # the newer transcript is read first, yet its "Fix the parser" is history
+        index = self.tk.TitleIndex()
+        self.assertEqual(index.find("/w", "Fix the parser"), SESSION_2)
+        self.assertEqual(index.find("/w", "Fix the parser"), SESSION_1)  # SESSION_2 is taken: the earlier title counts
+        self.assertEqual(index.find("/w", "Fix the parser"), "")
 
     def test_the_project_folder_follows_claude_code_naming(self):
         self.assertEqual(self.tk.project_dir("/Users/me/projects/livon.universe").name, "-Users-me-projects-livon-universe")
