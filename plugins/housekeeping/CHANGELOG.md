@@ -6,6 +6,11 @@ All notable changes to the **housekeeping** plugin are documented here. The form
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-11
+
+### Added
+- handoff: `write --title "<summary>"` names the Claude Code session after the note, the way `/rename` does, so it can be found by that name in `/resume` and in session-finder; the skill always passes a one-line summary of the session. The title (1 to 60 characters, one line, no control character; anything else is an error before anything is written) is appended as a `custom-title` line to the session's own transcript only after the note is saved, with `O_APPEND | O_NOFOLLOW` and never creating a file. A session that already has a name is never renamed (`session title kept`); no session, no transcript or more than one, a symbolic link, a transcript that ends mid-line or a failed write leave the title out (`session title not set: <why>`) and never the note, and the exit code does not change. `--json` gains `title` (`value`, `status` `set`/`kept`/`skipped`, `why`). The title also names the note's file, after an existing `/rename` name. The transcript format is Claude Code's own and internal, so this may need a change when Claude Code changes it.
+
 ## [0.6.0] - 2026-12-09
 
 ### Added
