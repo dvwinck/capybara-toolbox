@@ -425,6 +425,49 @@ class SessionTitleTest(TranscriptCase):
         self.assert_skipped(res, "t_failed", e="Input/output error")
         self.assertEqual(path.read_bytes(), before)
 
+    def test_a_short_write_is_completed(self):
+        path = self.transcript({"type": "user", "message": "hi"})
+        real_write = os.write
+
+        def short(fd, data):  # the kernel may take fewer bytes than asked: the rest must follow
+            data = bytes(data)
+            return real_write(fd, data[:5] if b"custom-title" in data else data)
+
+        with mock.patch.object(ho.os, "write", short):
+            res = self.write(title="Revisao")
+        self.assertEqual(res["title"]["status"], "set")
+        self.assertEqual(ho.transcript_title(self.SID), "Revisao")
+        self.assertTrue(path.read_bytes().endswith(b"\n"))
+
+    def test_a_write_that_fails_half_way_still_ends_the_line(self):
+        """A torn line without its newline would glue Claude Code's next entry to it and spoil both."""
+        path = self.transcript({"type": "user", "message": "hi"})
+        before = path.read_bytes()
+        real_write = os.write
+        calls = []
+
+        def torn(fd, data):
+            data = bytes(data)
+            if b"custom-title" in data or calls:
+                calls.append(data)
+                if len(calls) == 1:
+                    return real_write(fd, data[:5])
+                if data != b"\n":
+                    raise OSError(28, "No space left on device")
+            return real_write(fd, data)
+
+        with mock.patch.object(ho.os, "write", torn):
+            res = self.write(title="Revisao")
+        self.assert_skipped(res, "t_failed", e="No space left on device")
+        after = path.read_bytes()
+        self.assertTrue(after.startswith(before) and after.endswith(b"\n"))
+        self.assertEqual(after[len(before):], b'{"typ\n')
+
+    def test_a_kept_name_is_reported_without_control_characters(self):
+        self.transcript({"type": "custom-title", "customTitle": "a\x1b[31mb\x07", "sessionId": self.SID})
+        res = self.write(title="outro")
+        self.assertEqual(res["title"], {"value": "outro", "status": "kept", "why": "a\\x1b[31mb\\x07"})
+
     def test_a_platform_without_nofollow_nonblock_or_pread_skips_the_title(self):
         """Windows has none of these: the note is saved and the title skipped, never a traceback after the save."""
         path = self.transcript({"type": "user", "message": "hi"})

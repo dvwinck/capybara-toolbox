@@ -6,6 +6,12 @@ All notable changes to the **housekeeping** plugin are documented here. The form
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-11
+
+### Fixed
+- handoff: a short write to the transcript is completed instead of reported as a failure, and a write that fails half way still ends the line with a newline, so Claude Code's next entry is never glued to a torn one.
+- handoff: the name printed by `session title kept` (and given in `--json`'s `why`) has its control characters escaped: it is text from the transcript, not ours, and an escape sequence in it no longer reaches the terminal.
+
 ## [0.7.1] - 2026-12-11
 
 ### Fixed
@@ -14,7 +20,7 @@ All notable changes to the **housekeeping** plugin are documented here. The form
 ## [0.7.0] - 2026-12-11
 
 ### Added
-- handoff: `write --title "<summary>"` names the Claude Code session after the note, the way `/rename` does, so it can be found by that name in `/resume` and in session-finder; the skill always passes a one-line summary of the session. The title (1 to 60 characters, one line, no control character; anything else is an error before anything is written) is appended as a `custom-title` line to the session's own transcript only after the note is saved, with `O_APPEND | O_NOFOLLOW` and never creating a file. A session that already has a name is never renamed (`session title kept`); no session, no transcript or more than one, a symbolic link, a transcript that ends mid-line or a failed write leave the title out (`session title not set: <why>`) and never the note, and the exit code does not change. `--json` gains `title` (`value`, `status` `set`/`kept`/`skipped`, `why`). The title also names the note's file, after an existing `/rename` name. The transcript format is Claude Code's own and internal, so this may need a change when Claude Code changes it; and since Claude Code may list a session by the end of its transcript, a long conversation after the handoff can push the title out of `/resume`.
+- handoff: `write --title '<summary>'` names the Claude Code session after the note, the way `/rename` does, so it can be found by that name in `/resume` and in session-finder; the skill always passes a one-line summary of the session. The title (1 to 60 characters, one line, no control character; anything else is an error before anything is written) is appended as a `custom-title` line to the session's own transcript only after the note is saved, with `O_APPEND | O_NOFOLLOW` and never creating a file. A session that already has a name is never renamed (`session title kept`); no session, no transcript or more than one, a symbolic link, a transcript that ends mid-line or a failed write leave the title out (`session title not set: <why>`) and never the note, and the exit code does not change. `--json` gains `title` (`value`, `status` `set`/`kept`/`skipped`, `why`). The title also names the note's file, after an existing `/rename` name. The transcript format is Claude Code's own and internal, so this may need a change when Claude Code changes it; and since Claude Code may list a session by the end of its transcript, a long conversation after the handoff can push the title out of `/resume`.
 
 ## [0.6.0] - 2026-12-09
 

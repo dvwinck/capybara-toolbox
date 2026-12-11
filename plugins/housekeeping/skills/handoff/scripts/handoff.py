@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# handoff 0.7.1 - nota de fim de sessao com fatos do git coletados e citacoes conferidas (somente stdlib e git)
+# handoff 0.7.2 - nota de fim de sessao com fatos do git coletados e citacoes conferidas (somente stdlib e git)
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Diogo Winck
 #
@@ -25,7 +25,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 SCHEMA = 1  # of the --json output and of the data block inside a note
 NOTE_DIR = ".handoff"
 RECENT = 5  # commits listed in the note
@@ -697,8 +697,10 @@ def set_title(session_id, title):
     if len(paths) > 1:
         return skipped("t_many")
     current = transcript_title(session_id)
-    if current:
-        return {"value": title, "status": "kept", "why": current}
+    if current:  # a name from the transcript is someone else's text: shown with its control characters escaped
+        shown = "".join(ch.encode("unicode_escape").decode("ascii") if unicodedata.category(ch) in ("Cc", "Cs")
+                        else ch for ch in current)
+        return {"value": title, "status": "kept", "why": shown}
     if not all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_NONBLOCK", "pread")):  # Windows: no safe append
         return skipped("t_unsupported")
     line = json.dumps({"type": "custom-title", "customTitle": title, "sessionId": session_id},
@@ -717,8 +719,18 @@ def set_title(session_id, title):
         finally:
             os.close(fd)
         fd = os.open(str(paths[0]), os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:  # one write: O_APPEND puts the whole line after whatever Claude Code appended last
-            written = os.write(fd, data)
+        try:  # O_APPEND puts the line after whatever Claude Code appended last; a short write is completed
+            view = memoryview(data)
+            try:
+                while view:
+                    view = view[os.write(fd, view):]
+            except OSError:
+                if len(view) < len(data):  # a torn line must still end, or Claude Code's next entry glues to it
+                    try:
+                        os.write(fd, b"\n")
+                    except OSError:
+                        pass
+                raise
         finally:
             os.close(fd)
     except UnicodeError as e:  # check_title keeps these out; never raising is the contract all the same
@@ -727,8 +739,6 @@ def set_title(session_id, title):
         if e.errno == errno.ELOOP:
             return skipped("t_not_file")
         return skipped("t_failed", e=e.strerror or e)
-    if written != len(data):
-        return skipped("t_failed", e=f"{written} of {len(data)} bytes")
     return {"value": title, "status": "set", "why": None}
 
 
