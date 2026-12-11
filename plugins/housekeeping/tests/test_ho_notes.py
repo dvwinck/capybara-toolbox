@@ -196,8 +196,8 @@ class NewestNoteTest(NoteCase):
         self.assertIsNone(ho.newest_note(folder))
 
 
-class SessionNameTest(NoteCase):
-    """The file name carries the session: the name the user gave it (/rename), else its id."""
+class TranscriptCase(NoteCase):
+    """A temporary Claude config dir with this session's id in the environment, and its transcripts."""
     SID = "ebc148a4-b6c0-4322-a105-a5c364b7eceb"
 
     def setUp(self):
@@ -211,7 +211,13 @@ class SessionNameTest(NoteCase):
         folder = self.config / "projects" / "-some-project"
         folder.mkdir(parents=True, exist_ok=True)
         lines = [json.dumps(e) for e in entries]
-        (folder / ((sid or self.SID) + ".jsonl")).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        path = folder / ((sid or self.SID) + ".jsonl")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+
+class SessionNameTest(TranscriptCase):
+    """The file name carries the session: the name the user gave it (/rename), else its id."""
 
     def test_without_a_name_the_session_id_is_used(self):
         self.assertEqual(Path(self.write()["path"]).name, "2026-10-14-090507_%s.md" % self.SID)
@@ -298,6 +304,131 @@ class SessionNameTest(NoteCase):
         self.assertEqual(ho.newest_note(folder).name, "2026-10-14-090508-2_a.md")
         (folder / "2026-10-14-090508-2_a.md").unlink()
         self.assertEqual(ho.newest_note(folder).name, "2026-10-14-090508_b.md")
+
+
+class SessionTitleTest(TranscriptCase):
+    """`title=` names the session after the note: a `custom-title` line appended to its transcript, never over a
+    name it already has, never blocking the note."""
+
+    def setUp(self):
+        super().setUp()
+        before = ho.CLI_LANG
+        self.addCleanup(setattr, ho, "CLI_LANG", before)
+
+    def last_line(self, path):
+        return path.read_bytes().decode("utf-8").splitlines()[-1]
+
+    def assert_skipped(self, res, msg_id, **values):
+        self.assertTrue(Path(res["path"]).is_file())
+        self.assertEqual(res["title"]["status"], "skipped")
+        self.assertEqual(res["title"]["why"], ho.say(msg_id, **values))
+
+    def test_the_title_is_appended_and_names_the_file(self):
+        path = self.transcript({"type": "ai-title", "aiTitle": "Automatic title"})
+        res = self.write(title="Título: revisão do handoff")
+        self.assertEqual(res["title"], {"value": "Título: revisão do handoff", "status": "set", "why": None})
+        self.assertEqual(self.last_line(path),
+                         '{"type":"custom-title","customTitle":"Título: revisão do handoff","sessionId":"%s"}' % self.SID)
+        self.assertEqual(ho.transcript_title(self.SID), "Título: revisão do handoff")
+        self.assertEqual(Path(res["path"]).name, "2026-10-14-090507_titulo-revisao-do-handoff.md")
+
+    def test_a_name_from_rename_is_kept(self):
+        path = self.transcript({"type": "custom-title", "customTitle": "meu nome", "sessionId": self.SID})
+        before = path.read_bytes()
+        res = self.write(title="outro")
+        self.assertEqual(res["title"], {"value": "outro", "status": "kept", "why": "meu nome"})
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(Path(res["path"]).name, "2026-10-14-090507_meu-nome.md")
+
+    def test_a_second_handoff_keeps_the_first_title(self):
+        self.transcript({"type": "user", "message": "hi"})
+        self.assertEqual(self.write(title="primeiro")["title"]["status"], "set")
+        self.assertEqual(self.write(title="segundo")["title"]["status"], "kept")
+        self.assertEqual(ho.transcript_title(self.SID), "primeiro")
+
+    def test_an_invalid_title_saves_nothing(self):
+        path = self.transcript({"type": "user", "message": "hi"})
+        before = path.read_bytes()
+        for bad in ("", "   ", "x" * 61, "a\nb", "a\tb", "a b"):
+            with self.subTest(bad=bad), self.assertRaises(ho.HandoffError):
+                self.write(title=bad)
+        self.assertFalse((self.repo / ".handoff").exists())
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_sixty_characters_with_accents_and_emoji_are_accepted(self):
+        path = self.transcript({"type": "user", "message": "hi"})
+        title = "é" * 58 + "🦫x"
+        self.assertEqual(self.write(title="  " + title + "  ")["title"]["status"], "set")
+        self.assertIn(title.encode("utf-8"), path.read_bytes())
+        self.assertEqual(ho.transcript_title(self.SID), title)
+
+    def test_without_a_title_nothing_is_appended(self):
+        path = self.transcript({"type": "user", "message": "hi"})
+        before = path.read_bytes()
+        self.assertIsNone(self.write()["title"])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_the_title_follows_the_session_id_of_the_note(self):
+        mine = self.transcript({"type": "user", "message": "hi"})
+        other = self.transcript({"type": "user", "message": "hi"}, sid="abc-123")
+        before = mine.read_bytes()
+        self.assertEqual(self.write(session_id="abc-123", title="t")["title"]["status"], "set")
+        self.assertEqual(mine.read_bytes(), before)
+        self.assertEqual(ho.transcript_title("abc-123"), "t")
+        self.assertTrue(self.last_line(other).startswith('{"type":"custom-title"'))
+
+    def test_outside_claude_code_the_title_is_skipped(self):
+        os.environ.pop("CLAUDE_CODE_SESSION_ID")
+        self.assert_skipped(self.write(title="t"), "t_no_session", env=ho.ENV_SESSION)
+
+    def test_no_transcript_is_skipped(self):
+        self.assert_skipped(self.write(title="t"), "t_no_transcript")
+
+    def test_two_transcripts_of_one_session_are_skipped(self):
+        first = self.transcript({"type": "user", "message": "hi"})
+        second = self.config / "projects" / "-other" / first.name
+        second.parent.mkdir(parents=True)
+        second.write_bytes(first.read_bytes())
+        before = first.read_bytes()
+        self.assert_skipped(self.write(title="t"), "t_many")
+        self.assertEqual((first.read_bytes(), second.read_bytes()), (before, before))
+
+    def test_a_symlinked_transcript_is_skipped(self):
+        target = self.tmp / "elsewhere.jsonl"
+        target.write_text('{"type":"user"}\n', encoding="utf-8")
+        folder = self.config / "projects" / "-p"
+        folder.mkdir(parents=True)
+        (folder / (self.SID + ".jsonl")).symlink_to(target)
+        self.assert_skipped(self.write(title="t"), "t_not_file")
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"type":"user"}\n')
+
+    def test_a_transcript_that_ends_mid_line_is_skipped(self):
+        path = self.transcript({"type": "user", "message": "hi"})
+        for content in (b'{"type":"user"}\n{"type":"assist', b""):
+            with self.subTest(content=content):
+                path.write_bytes(content)
+                self.assert_skipped(self.write(title="t"), "t_partial")
+                self.assertEqual(path.read_bytes(), content)
+
+    def test_a_failed_append_is_skipped(self):
+        path = self.transcript({"type": "user", "message": "hi"})
+        before = path.read_bytes()
+        real_write = os.write
+
+        def failing(fd, data):
+            if b"custom-title" in bytes(data):
+                raise OSError(5, "Input/output error")
+            return real_write(fd, data)
+
+        with mock.patch.object(ho.os, "write", failing):
+            res = self.write(title="t")
+        self.assert_skipped(res, "t_failed", e="Input/output error")
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_the_reason_follows_the_language_of_the_run(self):
+        ho.use_lang("pt-BR")
+        res = self.write(title="t")
+        self.assertEqual(res["title"]["why"], ho.MSG["pt-BR"]["t_no_transcript"])
 
 
 class ClockTest(NoteCase):

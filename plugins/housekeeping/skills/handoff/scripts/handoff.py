@@ -13,9 +13,11 @@
 # Todo comando aceita --lang en|pt-BR (padrao: CAPYBARA_LANG, depois en); write grava a nota nesse idioma.
 # Saida: 0 tudo conferido, 1 citacao nao verificada ou algo mudou, 2 erro.
 import argparse
+import errno
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -34,6 +36,7 @@ ENV_SESSION = "CLAUDE_CODE_SESSION_ID"  # set by Claude Code in the shell of eve
 ENV_CONFIG = "CLAUDE_CONFIG_DIR"  # where Claude Code keeps its transcripts (default ~/.claude)
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")  # what may be put in a glob and in a file name
 LABEL_MAX = 60  # characters of the session label in a note's file name
+TITLE_MAX = 60  # characters of the session title `write --title` appends to the transcript
 
 # The fixed texts the tool writes into a note, per language. The pt-BR side is exactly what 0.3.1 wrote (accent-
 # free), so every note written before 0.4.0 is a pt-BR note. `resume` and `verify` recognise the tool's parts in
@@ -103,6 +106,11 @@ MSG = {
         "changed": "changed since the note:", "unchanged": "nothing changed in git since the note",
         "error": "error: {e}", "too_deep": "a structure of the note is too deep to read",
         "not_utf8": "text that does not fit in UTF-8 ({e})", "io": "read or write failure ({e})",
+        "title_bad": "the title must have 1 to {max} characters on one line, with no control characters: nothing was written",
+        "t_no_session": "no Claude Code session ({env})", "t_no_transcript": "the session's transcript was not found",
+        "t_many": "more than one transcript for this session", "t_not_file": "the transcript is not a regular file",
+        "t_partial": "the transcript ends mid-line (Claude Code may be writing it)",
+        "t_failed": "could not append to the transcript: {e}",
     },
     "pt-BR": {
         "git_missing": "git nao encontrado ({e})", "not_repo": "{path} nao e um repositorio git",
@@ -142,6 +150,11 @@ MSG = {
         "changed": "mudou desde a nota:", "unchanged": "nada mudou no git desde a nota",
         "error": "erro: {e}", "too_deep": "uma estrutura da nota e funda demais para ser lida",
         "not_utf8": "texto que nao cabe em UTF-8 ({e})", "io": "falha de leitura ou escrita ({e})",
+        "title_bad": "o titulo deve ter de 1 a {max} caracteres numa linha, sem caracteres de controle: nada foi gravado",
+        "t_no_session": "nao ha sessao do Claude Code ({env})", "t_no_transcript": "o transcript da sessao nao foi encontrado",
+        "t_many": "ha mais de um transcript para esta sessao", "t_not_file": "o transcript nao e um arquivo comum",
+        "t_partial": "o transcript termina no meio de uma linha (o Claude Code pode estar gravando)",
+        "t_failed": "nao consegui acrescentar ao transcript: {e}",
     },
 }
 
@@ -588,19 +601,24 @@ def slug(text):
     return text[:LABEL_MAX].strip("-.")
 
 
+def transcript_paths(session_id):
+    """The transcripts of a session (`<config dir>/projects/*/<id>.jsonl`), any kind of file; [] for an id that is
+    not one or when the config dir cannot be found."""
+    if not session_id or not SESSION_ID.fullmatch(session_id):
+        return []
+    try:  # Path.home() raises when there is no HOME and no passwd entry (a bare container): that is no transcript
+        config = os.environ.get(ENV_CONFIG) or str(Path.home() / ".claude")
+        return sorted(Path(config, "projects").glob("*/" + session_id + ".jsonl"))
+    except (OSError, RuntimeError, KeyError):
+        return []
+
+
 def transcript_title(session_id):
     """The name the user gave the session with /rename: the last `custom-title` entry of its Claude Code
     transcript (`<config dir>/projects/*/<id>.jsonl`). The automatic `ai-title` is not a name the user gave, so it
     is ignored. None when there is no transcript or no such entry; any read error is no name, never a failure."""
-    if not session_id or not SESSION_ID.fullmatch(session_id):
-        return None
     title = None
-    try:  # Path.home() raises when there is no HOME and no passwd entry (a bare container): that is no name too
-        config = os.environ.get(ENV_CONFIG) or str(Path.home() / ".claude")
-        paths = sorted(Path(config, "projects").glob("*/" + session_id + ".jsonl"))
-    except (OSError, RuntimeError, KeyError):
-        return None
-    for path in paths:
+    for path in transcript_paths(session_id):
         try:
             if not path.is_file():  # a FIFO or a device would block open() forever
                 continue
@@ -627,17 +645,77 @@ def row_session_name(rows):
     return next((v for k, v in rows if k.lower() in SESSION_NAME_KEYS), None)
 
 
-def session_label(session_id=None, session_name=None, rows=()):
+def session_id_of(session_id=None):
+    """`session_id`, else CLAUDE_CODE_SESSION_ID, stripped; "" when neither is set."""
+    return (os.environ.get(ENV_SESSION, "") if session_id is None else session_id).strip()
+
+
+def session_label(session_id=None, session_name=None, rows=(), title=None):
     """The session part of a note's file name, the first that leaves something usable: `session_name`, the draft's
-    `Session name` metainfo row, the name set with /rename, the session id; else nothing. `session_id` defaults
-    to CLAUDE_CODE_SESSION_ID."""
-    if session_id is None:
-        session_id = os.environ.get(ENV_SESSION, "")
-    session_id = session_id.strip()
-    for name in (session_name, row_session_name(rows)):
+    `Session name` metainfo row, the name set with /rename, `title` (the one `write --title` is about to set), the
+    session id; else nothing. `session_id` defaults to CLAUDE_CODE_SESSION_ID."""
+    session_id = session_id_of(session_id)
+    for name in (session_name, row_session_name(rows), transcript_title(session_id), title):
         if name and slug(name):
             return slug(name)
-    return slug(transcript_title(session_id) or "") or (slug(session_id) if SESSION_ID.fullmatch(session_id or "-") else "")
+    return slug(session_id) if SESSION_ID.fullmatch(session_id or "-") else ""
+
+
+def check_title(title):
+    """The session title of `write --title`, stripped: 1 to TITLE_MAX characters on one line, no control character.
+    None stays None; anything else is an error before anything is written."""
+    if title is None:
+        return None
+    title = title.strip()
+    if not 1 <= len(title) <= TITLE_MAX or any(unicodedata.category(ch) == "Cc" or ch in "\u2028\u2029" for ch in title):
+        raise HandoffError(say("title_bad", max=TITLE_MAX))
+    return title
+
+
+def set_title(session_id, title):
+    """Name the session `title`: append a `custom-title` entry (the line /rename writes) to its one transcript. Never
+    over a name the session already has, never creating or following a link, never raising: the result says
+    `set`, `kept` (`why` is the name kept) or `skipped` (`why` is the reason). The transcript format is Claude
+    Code's own and internal, which is why anything unexpected is a skip, never a guess."""
+    def skipped(msg_id, **values):
+        return {"value": title, "status": "skipped", "why": say(msg_id, **values)}
+    if not session_id or not SESSION_ID.fullmatch(session_id):
+        return skipped("t_no_session", env=ENV_SESSION)
+    paths = transcript_paths(session_id)
+    if not paths:
+        return skipped("t_no_transcript")
+    if len(paths) > 1:
+        return skipped("t_many")
+    current = transcript_title(session_id)
+    if current:
+        return {"value": title, "status": "kept", "why": current}
+    line = json.dumps({"type": "custom-title", "customTitle": title, "sessionId": session_id},
+                      ensure_ascii=False, separators=(",", ":")) + "\n"
+    data = line.encode("utf-8")
+    try:
+        if not stat.S_ISREG(os.lstat(paths[0]).st_mode):
+            return skipped("t_not_file")
+        fd = os.open(str(paths[0]), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:  # an empty file or a last line without its newline: Claude Code may be in the middle of writing
+            size = os.fstat(fd).st_size
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return skipped("t_not_file")
+            if size == 0 or os.pread(fd, 1, size - 1) != b"\n":
+                return skipped("t_partial")
+        finally:
+            os.close(fd)
+        fd = os.open(str(paths[0]), os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:  # one write: O_APPEND puts the whole line after whatever Claude Code appended last
+            written = os.write(fd, data)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return skipped("t_not_file")
+        return skipped("t_failed", e=e.strerror or e)
+    if written != len(data):
+        return skipped("t_failed", e=f"{written} of {len(data)} bytes")
+    return {"value": title, "status": "set", "why": None}
 
 
 def next_collision(folder, stamp):
@@ -650,9 +728,12 @@ def next_collision(folder, stamp):
     return max(taken) + 1 if taken else 1
 
 
-def write_note(root, draft, out_dir=None, base=None, lang=DEFAULT_LANG, session_id=None, session_name=None):
+def write_note(root, draft, out_dir=None, base=None, lang=DEFAULT_LANG, session_id=None, session_name=None, title=None):
     """Check the draft's citations, mark the ones that fail, and save the note, in `lang`, in a new file (never over
-    another) named after the time and the session (see session_label)."""
+    another) named after the time and the session (see session_label). With `title`, the session is then named
+    after it (see set_title): only once the note is saved, so the title never costs the note."""
+    title = check_title(title)
+    session_id = session_id_of(session_id)
     facts = collect(root, base)
     agent_rows, body, skipped = split_front(draft)
     agent_rows = clean_meta(agent_rows)
@@ -673,7 +754,7 @@ def write_note(root, draft, out_dir=None, base=None, lang=DEFAULT_LANG, session_
     except OSError as e:
         raise HandoffError(say("mkdir_failed", folder=folder, e=e.strerror or e))
     stamp = time.strftime("%Y-%m-%d-%H%M%S", now)
-    label = session_label(session_id, session_name, agent_rows)
+    label = session_label(session_id, session_name, agent_rows, title)
     suffix = "_" + label if label else ""
     n = next_collision(folder, stamp)
     while True:
@@ -700,7 +781,8 @@ def write_note(root, draft, out_dir=None, base=None, lang=DEFAULT_LANG, session_
         raise HandoffError(say("write_failed", path=folder / name, e=e.strerror or e))
     os.close(fd)
     return {"path": str(folder / name), "session": label, "facts": facts, "meta": meta, "citations": results,
-            "missing": missing_sections(body, lang), "missing_meta": missing_meta(agent_rows, lang)}
+            "missing": missing_sections(body, lang), "missing_meta": missing_meta(agent_rows, lang),
+            "title": set_title(session_id, title) if title else None}
 
 
 TITLE = re.compile(r"# Handoff - [^\n]*\n\n")
