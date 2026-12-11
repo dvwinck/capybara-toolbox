@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# handoff 0.7.0 - nota de fim de sessao com fatos do git coletados e citacoes conferidas (somente stdlib e git)
+# handoff 0.7.1 - nota de fim de sessao com fatos do git coletados e citacoes conferidas (somente stdlib e git)
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Diogo Winck
 #
@@ -25,7 +25,7 @@ import time
 import unicodedata
 from pathlib import Path
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 SCHEMA = 1  # of the --json output and of the data block inside a note
 NOTE_DIR = ".handoff"
 RECENT = 5  # commits listed in the note
@@ -112,6 +112,7 @@ MSG = {
         "t_many": "more than one transcript for this session", "t_not_file": "the transcript is not a regular file",
         "t_partial": "the transcript ends mid-line (Claude Code may be writing it)",
         "t_failed": "could not append to the transcript: {e}",
+        "t_unsupported": "this system cannot append to the transcript safely (no O_NOFOLLOW, O_NONBLOCK or pread)",
         "title_set": "session title set: {title}",
         "title_kept": "session title kept: {name} (the session already has a name; handoff never renames it)",
         "title_skipped": "session title not set: {why}",
@@ -159,6 +160,7 @@ MSG = {
         "t_many": "ha mais de um transcript para esta sessao", "t_not_file": "o transcript nao e um arquivo comum",
         "t_partial": "o transcript termina no meio de uma linha (o Claude Code pode estar gravando)",
         "t_failed": "nao consegui acrescentar ao transcript: {e}",
+        "t_unsupported": "este sistema nao consegue acrescentar ao transcript com seguranca (sem O_NOFOLLOW, O_NONBLOCK ou pread)",
         "title_set": "titulo da sessao gravado: {title}",
         "title_kept": "titulo da sessao mantido: {name} (a sessao ja tem nome; o handoff nunca a renomeia)",
         "title_skipped": "titulo da sessao nao gravado: {why}",
@@ -697,6 +699,8 @@ def set_title(session_id, title):
     current = transcript_title(session_id)
     if current:
         return {"value": title, "status": "kept", "why": current}
+    if not all(hasattr(os, name) for name in ("O_NOFOLLOW", "O_NONBLOCK", "pread")):  # Windows: no safe append
+        return skipped("t_unsupported")
     line = json.dumps({"type": "custom-title", "customTitle": title, "sessionId": session_id},
                       ensure_ascii=False, separators=(",", ":")) + "\n"
     try:

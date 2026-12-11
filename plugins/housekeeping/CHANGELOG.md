@@ -6,6 +6,11 @@ All notable changes to the **housekeeping** plugin are documented here. The form
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-11
+
+### Fixed
+- handoff: on a system without `os.O_NOFOLLOW`, `os.O_NONBLOCK` or `os.pread` (Windows), `write --title` printed a traceback after the note was already saved, so an agent would write it again. The title is now skipped there (`session title not set: this system cannot append to the transcript safely`) and the note is reported as saved.
+
 ## [0.7.0] - 2026-12-11
 
 ### Added
