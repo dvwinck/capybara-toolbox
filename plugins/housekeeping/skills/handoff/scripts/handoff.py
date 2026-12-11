@@ -669,12 +669,13 @@ def session_label(session_id=None, session_name=None, rows=(), title=None):
 
 
 def check_title(title):
-    """The session title of `write --title`, stripped: 1 to TITLE_MAX characters on one line, no control character.
-    None stays None; anything else is an error before anything is written."""
+    """The session title of `write --title`, stripped: 1 to TITLE_MAX characters on one line, no control character
+    and no lone surrogate (what argv bytes that are not UTF-8 decode to). None stays None; anything else is an
+    error before anything is written."""
     if title is None:
         return None
     title = title.strip()
-    if not 1 <= len(title) <= TITLE_MAX or any(unicodedata.category(ch) == "Cc" or ch in "\u2028\u2029" for ch in title):
+    if not 1 <= len(title) <= TITLE_MAX or any(unicodedata.category(ch) in ("Cc", "Cs") or ch in "\u2028\u2029" for ch in title):
         raise HandoffError(say("title_bad", max=TITLE_MAX))
     return title
 
@@ -698,8 +699,8 @@ def set_title(session_id, title):
         return {"value": title, "status": "kept", "why": current}
     line = json.dumps({"type": "custom-title", "customTitle": title, "sessionId": session_id},
                       ensure_ascii=False, separators=(",", ":")) + "\n"
-    data = line.encode("utf-8")
     try:
+        data = line.encode("utf-8")
         if not stat.S_ISREG(os.lstat(paths[0]).st_mode):
             return skipped("t_not_file")
         fd = os.open(str(paths[0]), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -716,6 +717,8 @@ def set_title(session_id, title):
             written = os.write(fd, data)
         finally:
             os.close(fd)
+    except UnicodeError as e:  # check_title keeps these out; never raising is the contract all the same
+        return skipped("t_failed", e=e)
     except OSError as e:
         if e.errno == errno.ELOOP:
             return skipped("t_not_file")

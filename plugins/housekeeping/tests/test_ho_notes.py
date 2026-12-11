@@ -349,7 +349,7 @@ class SessionTitleTest(TranscriptCase):
     def test_an_invalid_title_saves_nothing(self):
         path = self.transcript({"type": "user", "message": "hi"})
         before = path.read_bytes()
-        for bad in ("", "   ", "x" * 61, "a\nb", "a\tb", "a b"):
+        for bad in ("", "   ", "x" * 61, "a\nb", "a\tb", "a\u2028b", "abc\udcff"):  # the last: argv bytes that are not UTF-8
             with self.subTest(bad=bad), self.assertRaises(ho.HandoffError):
                 self.write(title=bad)
         self.assertFalse((self.repo / ".handoff").exists())
