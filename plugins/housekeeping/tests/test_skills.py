@@ -78,6 +78,12 @@ class SkillFilesTest(unittest.TestCase):
         models = {f.name: frontmatter((f / "SKILL.md").read_text(encoding="utf-8")).get("model") for f in SKILLS.iterdir()}
         self.assertEqual(models, {"doc-truth": None, "handoff": "haiku", "todo-sweep": None, "tweet": "haiku"})
 
+    def test_the_handoff_title_is_passed_in_single_quotes(self):
+        """A title in double quotes is shell text: a backtick or a `$` in it would run or expand before the tool sees it."""
+        text = (SKILLS / "handoff" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("--title '<title>'", text)
+        self.assertNotIn('--title "', text)
+
     def test_the_handoff_example_header_is_exactly_what_the_tool_renders(self):
         from helpers import load_handoff
         ho = load_handoff()
